@@ -53,6 +53,7 @@ type StartedService struct {
 	// groupID          int
 	// systemProxyEnabled      bool
 	serviceAccess           sync.RWMutex
+	lifecycleAccess         sync.Mutex
 	serviceStatus           *ServiceStatus
 	serviceStatusSubscriber *observable.Subscriber[*ServiceStatus]
 	serviceStatusObserver   *observable.Observer[*ServiceStatus]
@@ -230,6 +231,8 @@ func (s *StartedService) followInstance(ctx context.Context, run func(ctx contex
 }
 
 func (s *StartedService) StartOrReloadService(ctx context.Context, profileContent string, options *OverrideOptions) error {
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
 	s.serviceAccess.Lock()
 	switch s.serviceStatus.Status {
 	case ServiceStatus_IDLE, ServiceStatus_STARTED, ServiceStatus_STARTING, ServiceStatus_FATAL:
@@ -284,6 +287,8 @@ func (s *StartedService) Close() {
 }
 
 func (s *StartedService) CloseService() error {
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
 	s.serviceAccess.Lock()
 	switch s.serviceStatus.Status {
 	case ServiceStatus_STARTING, ServiceStatus_STARTED:

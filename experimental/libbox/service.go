@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"strconv"
 	"sync"
@@ -81,7 +82,12 @@ func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformO
 	w.myTunName = options.Name
 	w.myTunAddress = myTunAddress(options)
 	w.iif.RegisterMyInterface(options.Name)
-	return tun.New(*options)
+	tunInterface, err := tun.New(*options)
+	if err != nil {
+		_ = os.NewFile(uintptr(dupFd), "tun").Close()
+		return nil, E.Cause(err, "create tun interface")
+	}
+	return tunInterface, nil
 }
 
 func (w *platformInterfaceWrapper) ProcessPlatformOptions(options option.TunPlatformOptions) error {

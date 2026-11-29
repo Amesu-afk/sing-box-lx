@@ -45,7 +45,9 @@ func baseReportMetadata() reportMetadata {
 
 func writeReportFile(destPath string, name string, content []byte) {
 	filePath := filepath.Join(destPath, name)
-	os.WriteFile(filePath, content, 0o666)
+	// lx:begin report-config-privacy
+	os.WriteFile(filePath, content, 0o600)
+	// lx:end
 	chownReport(filePath)
 }
 

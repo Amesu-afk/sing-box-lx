@@ -62,7 +62,9 @@ func configSnapshotPath() string {
 
 func saveConfigSnapshot(configContent string) {
 	snapshotPath := configSnapshotPath()
-	os.WriteFile(snapshotPath, []byte(configContent), 0o666)
+	// lx:begin report-config-privacy
+	os.WriteFile(snapshotPath, []byte(configContent), 0o600)
+	// lx:end
 	chownReport(snapshotPath)
 }
 
