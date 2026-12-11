@@ -174,7 +174,7 @@ func (c *CacheFile) startCacheCleanup() {
 }
 
 func (c *CacheFile) start() error {
-	const fileMode = 0o666
+	const fileMode = 0o600 // lx: cache.db holds DNS history/FakeIP map — owner-only
 	cacheFile, err := filemanager.OpenFile(c.ctx, c.path, os.O_RDWR|os.O_CREATE, fileMode)
 	if err != nil {
 		return err
@@ -334,7 +334,7 @@ func (c *CacheFile) resetDB(failedDB *bbolt.DB, reason any) {
 		c.DB = nil
 		return
 	}
-	db, err := bbolt.Open(c.path, 0o666, &bbolt.Options{Timeout: time.Second})
+	db, err := bbolt.Open(c.path, 0o600, &bbolt.Options{Timeout: time.Second}) // lx: owner-only, see fileMode in start()
 	if err != nil {
 		c.logger.Error(E.Cause(err, "reset database"))
 		c.DB = nil

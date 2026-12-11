@@ -155,7 +155,12 @@ func init() {
 	// 2026-11-02). Tailscale is the single largest
 	// dependency in the APK; the size cost is accepted. The AAR now matches the desktop
 	// LX_TAGS set (Makefile.lx), which carries with_tailscale since 2026-09-04.
-	sharedTags = append(sharedTags, "with_tailscale", "ts_omit_logtail", "ts_omit_ssh", "ts_omit_drive", "ts_omit_taildrop", "ts_omit_webclient", "ts_omit_doctor", "ts_omit_capture", "ts_omit_kube", "ts_omit_aws", "ts_omit_synology", "ts_omit_bird")
+	// lx:no-tailscale (TarnVPN): Tarn's AAR deliberately excludes Tailscale, unlike
+	// LxBox above — it is the single largest dependency by size and Tarn profiles
+	// never declare tailscale endpoints, so a config referencing one fails fast
+	// instead of carrying dead weight in every APK. Restore the append above to
+	// re-enable (upstream append line is in the lx.54 block comment).
+	_ = "with_tailscale intentionally omitted from the Tarn AAR tag set"
 	// lx:end tailscale
 	notMemcTags = append(notMemcTags, "with_low_memory")
 	debugTags = append(debugTags, "debug")

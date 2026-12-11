@@ -172,7 +172,7 @@ func (t *Outbound) configure(controlConn *control.Conn, events chan<- control.Ev
 	proxyPassword := t.proxy.Password()
 	t.logger.Trace("created upstream proxy at ", proxyPort)
 	t.logger.Trace("upstream proxy username ", proxyUsername)
-	t.logger.Trace("upstream proxy password ", proxyPassword)
+	// lx: the proxy password must not land in trace logs — reports archive the log.
 	confOptions := []*control.KeyVal{
 		control.NewKeyVal("Socks5Proxy", proxyPort),
 		control.NewKeyVal("Socks5ProxyUsername", proxyUsername),

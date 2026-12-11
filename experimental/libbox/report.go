@@ -104,7 +104,7 @@ func readPlatformSnapshot() json.RawMessage {
 }
 
 func initReportDir(path string) {
-	os.MkdirAll(path, 0o777)
+	os.MkdirAll(path, 0o700) // lx: report dirs hold redacted snapshots + logs — owner-only
 	chownReport(path)
 }
 
