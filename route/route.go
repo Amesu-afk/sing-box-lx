@@ -31,6 +31,8 @@ import (
 	"github.com/sagernet/sing/common/uot"
 )
 
+const maxSniffPacketBuffers = 16
+
 var defaultPacketSniffers = []sniff.PacketSniffer{
 	sniff.DomainNameQuery,
 	sniff.QUICClientHello,
@@ -161,6 +163,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	}
 	if selectedRule == nil {
 		selectedOutbound = r.outbound.Default()
+		r.countRuleHit(ctx, len(r.rules)) // lx: SPEC 167 — final
 	}
 	chain, err := resolveOutboundLx(selectedOutbound, N.NetworkTCP) // lx: a urltest group picks its node per connection
 	if err != nil {
@@ -175,6 +178,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
 	metadata.OutboundChain = chain
+	metadata.ActualOutboundLx = actualOutboundLx(r.trackers) // lx: SPEC 138 — before the trackers copy metadata
 	// lx:begin SPEC 139
 	if lxtrace.Routed(ctx, &metadata, selectedRule, selectedOutbound) {
 		closeRoutedLx(conn, onClose)
@@ -328,6 +332,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	if selectedRule == nil || selectReturn {
 		selectedOutbound = r.outbound.Default()
+		r.countRuleHit(ctx, len(r.rules)) // lx: SPEC 167 — final
 	}
 	chain, err := resolveOutboundLx(selectedOutbound, N.NetworkUDP) // lx: a urltest group picks its node per connection
 	if err != nil {
@@ -343,6 +348,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
 	metadata.OutboundChain = chain
+	metadata.ActualOutboundLx = actualOutboundLx(r.trackers) // lx: SPEC 138 — before the trackers copy metadata
 	// lx:begin SPEC 139
 	if lxtrace.Routed(ctx, &metadata, selectedRule, selectedOutbound) {
 		closeRoutedLx(conn, onClose)
@@ -366,7 +372,11 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	return nil
 }
 
-func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
+func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) (lxResult adapter.PreMatchResult) { // lx: SPEC 167 — named result
+	// lx:begin SPEC 167
+	lxRuleIndex := -1
+	defer func() { r.countPreMatchHit(&metadata, lxRuleIndex, lxResult) }()
+	// lx:end SPEC 167
 	ctx := log.ContextWithNewID(r.ctx)
 	metadata.PreMatch = true
 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
@@ -380,6 +390,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 		if !currentRule.Match(&metadata) {
 			continue
 		}
+		lxRuleIndex = currentRuleIndex // lx: SPEC 167
 		ruleDescription := currentRule.String()
 		if ruleDescription != "" {
 			r.logger.DebugContext(ctx, "pre-match[", currentRuleIndex, "] ", currentRule, " => ", currentRule.Action())
@@ -478,6 +489,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 			return continueResult
 		}
 	}
+	lxRuleIndex = len(r.rules) // lx: SPEC 167 — the final outbound counts after the rules
 	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "")
 }
 
@@ -659,6 +671,7 @@ match:
 		if !currentRule.Match(metadata) {
 			continue
 		}
+		r.countRuleHit(ctx, currentRuleIndex) // lx: SPEC 167
 		ruleDescription := currentRule.String()
 		if ruleDescription != "" {
 			r.logger.DebugContext(ctx, "match[", currentRuleIndex, "] ", currentRule, " => ", currentRule.Action())
@@ -687,12 +700,6 @@ match:
 			applyRouteOptionsOverride(metadata, routeOptions)
 			if routeOptions.NetworkStrategy != nil {
 				metadata.NetworkStrategy = routeOptions.NetworkStrategy
-			}
-			if len(routeOptions.NetworkType) > 0 {
-				metadata.NetworkType = routeOptions.NetworkType
-			}
-			if len(routeOptions.FallbackNetworkType) > 0 {
-				metadata.FallbackNetworkType = routeOptions.FallbackNetworkType
 			}
 			if routeOptions.FallbackDelay != 0 {
 				metadata.FallbackDelay = routeOptions.FallbackDelay
@@ -832,6 +839,9 @@ func (r *Router) actionSniff(
 			r.logger.DebugContext(ctx, "packet sniff skipped due to previous error: ", metadata.SniffError)
 			return
 		}
+		defer func() {
+			metadata.SniffContext = nil
+		}()
 		quicMoreData := func() bool {
 			return slices.Equal(metadata.SnifferNames, action.SnifferNames) && errors.Is(metadata.SniffError, sniff.ErrNeedMoreData)
 		}
@@ -841,6 +851,11 @@ func (r *Router) actionSniff(
 		} else {
 			packetSniffers = defaultPacketSniffers
 		}
+		sniffTimeout := C.ReadPayloadTimeout
+		if action.Timeout > 0 {
+			sniffTimeout = action.Timeout
+		}
+		deadline := time.Now().Add(sniffTimeout)
 		var err error
 		for _, packetBuffer := range inputPacketBuffers {
 			if quicMoreData() {
@@ -866,18 +881,14 @@ func (r *Router) actionSniff(
 			}
 			goto finally
 		}
-		for {
+		for len(inputPacketBuffers)+len(packetBuffers) < maxSniffPacketBuffers {
 			var (
 				sniffBuffer = buf.NewPacket()
 				destination M.Socksaddr
 				done        = make(chan struct{})
 			)
 			go func() {
-				sniffTimeout := C.ReadPayloadTimeout
-				if action.Timeout > 0 {
-					sniffTimeout = action.Timeout
-				}
-				inputPacketConn.SetReadDeadline(time.Now().Add(sniffTimeout))
+				inputPacketConn.SetReadDeadline(deadline)
 				destination, err = inputPacketConn.ReadPacket(sniffBuffer)
 				inputPacketConn.SetReadDeadline(time.Time{})
 				close(done)

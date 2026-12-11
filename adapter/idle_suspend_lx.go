@@ -25,11 +25,11 @@ type IdleSuspendable interface {
 	Tag() string
 	// SuspendIfIdle applies one idle-tick decision. threshold is the idle window
 	// for UNREACHABLE endpoints; reachableThreshold (0 = disabled) is the longer
-	// window after which even a reachable endpoint suspends (lx_idle_suspend_reachable).
+	// window after which even a reachable endpoint suspends (lx.wg.idle.suspend_reachable).
 	SuspendIfIdle(reachable bool, threshold time.Duration, reachableThreshold time.Duration)
 	// TeardownIfSlept applies the level-3 decision: an endpoint asleep longer than
 	// threshold is released completely (device closed, netstack freed) and rebuilt
-	// on the next dial. 0 = disabled. lx_idle_teardown (SPEC 020).
+	// on the next dial. 0 = disabled. lx.wg.idle.teardown (SPEC 020).
 	TeardownIfSlept(threshold time.Duration)
 }
 
@@ -74,6 +74,9 @@ const (
 	// EndpointStateDisabled: switched off by EndpointToggle (SPEC 106); reported
 	// over whatever sleep level the device is at underneath.
 	EndpointStateDisabled = "disabled"
+	// EndpointStateFailed: the start of the endpoint failed and the rest of the
+	// box runs without it (SPEC 175); it stays down until the next start.
+	EndpointStateFailed = "failed"
 )
 
 // EndpointToggle is implemented by a WG/AWG endpoint: manual on/off switch

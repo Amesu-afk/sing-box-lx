@@ -48,6 +48,11 @@ func parseConfig(ctx context.Context, configContent string) (option.Options, err
 	return options, nil
 }
 
+func ParseConfig(configContent string) error {
+	_, err := parseConfig(baseContext(nil), configContent)
+	return err
+}
+
 func CheckConfig(configContent string) error {
 	ctx := baseContext(nil)
 	options, err := parseConfig(ctx, configContent)
@@ -110,6 +115,10 @@ func (s *platformInterfaceStub) NetworkInterfaces() ([]adapter.NetworkInterface,
 }
 
 func (s *platformInterfaceStub) UnderNetworkExtension() bool {
+	return false
+}
+
+func (s *platformInterfaceStub) UnderAppStore() bool {
 	return false
 }
 
@@ -258,6 +267,11 @@ func GenerateConfigSchema() (*StringBox, error) {
 
 func FormatConfig(configContent string) (*StringBox, error) {
 	options, err := parseConfig(baseContext(nil), configContent)
+	if err != nil {
+		return nil, err
+	}
+	// lx: SPEC 037 — same canonical lx block as the GetRunningConfig snapshot
+	_, err = option.ResolveLX(&options)
 	if err != nil {
 		return nil, err
 	}

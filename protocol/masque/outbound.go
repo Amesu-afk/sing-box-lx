@@ -438,6 +438,16 @@ func buildH2TLSClient(
 	// Start from what the user configured (SPEC 062: `tls` is theirs now), then
 	// impose the parts masque decides itself.
 	tlsOptions := common.PtrValueOrDefault(options.TLS)
+	// What warnUnsupportedTLSOptions reports as ignored must not reach the
+	// shared layer: `utls`, `reality` and a system `engine` select a client
+	// without a standard config there, `ech` and kTLS are applied or rejected
+	// by it.
+	tlsOptions.Engine = ""
+	tlsOptions.UTLS = nil
+	tlsOptions.Reality = nil
+	tlsOptions.ECH = nil
+	tlsOptions.KernelTx = false
+	tlsOptions.KernelRx = false
 	tlsOptions.Enabled = true
 	tlsOptions.ServerName = serverName
 	// ALPN follows the transport, never the config — warnUnsupportedTLSOptions
@@ -923,6 +933,10 @@ func (o *Outbound) connectH3Once(ctx context.Context, handshakeBudget time.Durat
 	// io.ErrShortBuffer, which quic-go treats as fatal. Closest to the detour
 	// conn, below the SPEC 146 wrapper; a kernel socket passes through untouched.
 	rawConn := lxdatagram.TruncateReads(udpConn, o.logger)
+	// lx: SPEC 021 — the socket stays hidden from quic-go (it would set "don't
+	// fragment"), so the batched reads quic-go gives a socket it owns are put
+	// back here. A conn carried by another outbound passes through untouched.
+	rawConn = lxdatagram.BatchReads(rawConn)
 	if deadline.NeedAdditionalReadDeadline(rawConn) {
 		rawConn = deadline.NewConn(rawConn)
 	}
@@ -949,13 +963,20 @@ func (o *Outbound) connectH3Once(ctx context.Context, handshakeBudget time.Durat
 		return nil, nil, E.Cause(err, "dial quic")
 	}
 	authStage := o.beginAuthLx(ctx, "h3") // lx: SPEC 139 — `auth` stage: CONNECT-IP status
-	tr, ipConn, err := masque.ConnectTunnelH3(ctx, o.profile, quicConn, o.uri)
+	// lx: SPEC 108 — the CONNECT-IP exchange is bounded on its own.
+	closer, ipConn, err := boundConnectExchangeLx(ctx, func(ctx context.Context) (io.Closer, masque.IpConn, error) {
+		tr, ipConn, err := masque.ConnectTunnelH3(ctx, o.profile, quicConn, o.uri)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &h3Closer{transport: tr, rawConn: udpConn}, ipConn, nil
+	})
 	endAuthLx(authStage, err) // lx: SPEC 139
 	if err != nil {
 		_ = udpConn.Close()
 		return nil, nil, err
 	}
-	return &h3Closer{transport: tr, rawConn: udpConn}, ipConn, nil
+	return closer, ipConn, nil
 }
 
 func (o *Outbound) connectH2(ctx context.Context) (io.Closer, masque.IpConn, error) {
@@ -994,7 +1015,10 @@ func (o *Outbound) connectH2Once(ctx context.Context) (io.Closer, masque.IpConn,
 		return nil, nil, E.Cause(err, "tls handshake")
 	}
 	authStage := o.beginAuthLx(ctx, "h2") // lx: SPEC 139 — `auth` stage: CONNECT-IP status
-	closer, ipConn, err := masque.ConnectTunnelH2(ctx, o.profile, tlsConn, o.uri)
+	// lx: SPEC 108 — the CONNECT-IP exchange is bounded on its own.
+	closer, ipConn, err := boundConnectExchangeLx(ctx, func(ctx context.Context) (io.Closer, masque.IpConn, error) {
+		return masque.ConnectTunnelH2(ctx, o.profile, tlsConn, o.uri)
+	})
 	endAuthLx(authStage, err) // lx: SPEC 139
 	return closer, ipConn, err
 }
@@ -1039,6 +1063,12 @@ func (o *Outbound) pumpToTunnel(s *session) {
 // them into the userspace stack.
 func (o *Outbound) pumpFromTunnel(s *session) {
 	defer o.teardownSession(s)
+	// lx: SPEC 021 — the packets of one burst go to the stack as a batch, and
+	// through GRO where the device is the userspace stack: TCP then handles and
+	// acknowledges one merged segment instead of each 1280-byte packet.
+	queued, _ := s.ipConn.(interface{ ReadQueuedPacket() []byte })
+	coalescing := wireguard.NewCoalescingWriter(s.device)
+	batch := make([][]byte, 0, pumpBatchSize)
 	for s.ctx.Err() == nil {
 		packet, err := s.ipConn.ReadPacket()
 		if err != nil {
@@ -1046,12 +1076,27 @@ func (o *Outbound) pumpFromTunnel(s *session) {
 			return
 		}
 		s.markActivity(time.Now().UnixNano())
-		if _, err = s.device.Write([][]byte{packet}, 0); err != nil {
+		batch = append(batch[:0], packet)
+		if queued != nil {
+			for len(batch) < pumpBatchSize {
+				next := queued.ReadQueuedPacket()
+				if next == nil {
+					break
+				}
+				batch = append(batch, next)
+			}
+		}
+		if coalescing != nil {
+			coalescing.Write(batch)
+		} else if _, err = s.device.Write(batch, 0); err != nil {
 			o.pumpFatal(s, "write to stack", err)
 			return
 		}
 	}
 }
+
+// pumpBatchSize bounds the packets pumpFromTunnel hands to the stack at once.
+const pumpBatchSize = 64
 
 // pumpFatal logs the reason a pump is about to die, exactly once per tunnel
 // death: teardownSession cancels s.ctx BEFORE closing ipConn/device, so the

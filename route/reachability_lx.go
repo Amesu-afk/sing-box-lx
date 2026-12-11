@@ -112,7 +112,7 @@ func (r *Router) computeReachability() reachability {
 
 // SelectionRefs implements adapter.ReachabilityReporter (SPEC 097): the
 // incoming edges into tag from the cached walk. Computed whether or not the
-// idle tick runs — lx.wg.build_max works without lx.wg.idle_suspend; the event
+// idle tick runs — lx.wg.idle.build_max works without lx.wg.idle.suspend; the event
 // points invalidate the cache either way.
 func (r *Router) SelectionRefs(tag string) (manual int, auto int) {
 	_, refs := r.reachability()
@@ -217,7 +217,7 @@ func walkReachable(tag string, manual bool, result *reachability, resolve func(t
 	}
 
 	// An ordinary outbound routes through its static detour dependencies (a
-	// chain outbound lists its positions here).
+	// chain lists its top hop, a chain hop its position and the hop below).
 	for _, dependency := range outbound.Dependencies() {
 		walkReachable(dependency, false, result, resolve)
 	}
@@ -238,15 +238,15 @@ func walkReachable(tag string, manual bool, result *reachability, resolve func(t
 func (r *Router) startIdleSuspend() error {
 	if r.idleSuspend <= 0 {
 		if r.idleSuspendReachable > 0 {
-			return E.New("lx.wg.idle_suspend_reachable requires lx.wg.idle_suspend")
+			return E.New("lx.wg.idle.suspend_reachable requires lx.wg.idle.suspend")
 		}
 		if r.idleTeardownSet {
-			return E.New("lx.wg.idle_teardown requires lx.wg.idle_suspend")
+			return E.New("lx.wg.idle.teardown requires lx.wg.idle.suspend")
 		}
 		return nil
 	}
 	if r.idleSuspendReachable > 0 && r.idleSuspendReachable < r.idleSuspend {
-		return E.New("lx.wg.idle_suspend_reachable must be >= lx.wg.idle_suspend")
+		return E.New("lx.wg.idle.suspend_reachable must be >= lx.wg.idle.suspend")
 	}
 	r.idleStop = make(chan struct{})
 	period := r.idleSuspend / idleTickDivisor
@@ -331,17 +331,6 @@ func (r *Router) suspendIdleEndpoints(reachable map[string]bool) {
 	for _, outbound := range r.outbound.Outbounds() {
 		if suspendable, ok := outbound.(adapter.IdleSuspendable); ok {
 			suspend(suspendable)
-		}
-		// SPEC 073: звенья-endpoint'ы цепочек живут вне менеджера endpoint'ов —
-		// тик обязан дотянуться и до них, иначе отсидевший WG-клон держит горячий
-		// стек бесконечно. Достижимость — по тегу цепочки-владельца.
-		if holder, ok := outbound.(adapter.EndpointCloneHolder); ok {
-			for _, endpoint := range holder.CloneEndpoints() {
-				if suspendable, ok := endpoint.(adapter.IdleSuspendable); ok {
-					suspendable.SuspendIfIdle(reachable[holder.Tag()], r.idleSuspend, r.idleSuspendReachable)
-					suspendable.TeardownIfSlept(r.idleTeardown)
-				}
-			}
 		}
 	}
 }

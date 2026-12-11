@@ -137,6 +137,11 @@ type Endpoint struct {
 	// SPEC 149: disable_taildrop; checks in taildrop.go and taildrop_send.go.
 	taildropDisabled bool
 	// lx:end tailscale-taildrop
+	// lx:begin SPEC 175
+	// A failed start fails this endpoint only; logic in start_failure_lx.go.
+	startFailure atomic.Pointer[startFailureLx]
+	startScope   *adapter.Scope
+	// lx:end SPEC 175
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
@@ -259,21 +264,32 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}, nil
 }
 
-func (t *Endpoint) References() []string {
+func (t *Endpoint) References() ([]string, []string) {
 	if t.detour == "" {
-		return nil
+		return nil, nil
 	}
-	return []string{t.detour}
+	return []string{t.detour}, nil
 }
 
+// lx:begin SPEC 175
 func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	return t.startStageLx(stage, scope)
+}
+
+// lx:end SPEC 175
+
+func (t *Endpoint) startStage(stage adapter.StartStage, scope *adapter.Scope) error { // lx: SPEC 175 renamed from Start
 	switch stage {
 	case adapter.StartStateInitialize:
 		mkdirErr := filemanager.MkdirAll(t.ctx, t.server.Dir, 0o700)
 		if mkdirErr != nil {
 			return E.Cause(mkdirErr, "create state directory")
 		}
-		if !version.IsAppleTV() {
+		// lx:begin tailscale-taildrop
+		// SPEC 181 §5.4: with disable_taildrop the folder is not created.
+		t.taildrop.disabled = t.taildropDisabled
+		if !version.IsAppleTV() && !t.taildropDisabled {
+			// lx:end tailscale-taildrop
 			mkdirErr = filemanager.MkdirAll(t.ctx, t.taildrop.directory, 0o700)
 			if mkdirErr != nil {
 				return E.Cause(mkdirErr, "create taildrop directory")
@@ -453,7 +469,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 	if err != nil {
 		return err
 	}
-	scope.Add(t.server.Close)
+	scope.Add(t.closeServerLx) // lx: SPEC 178 close the netstack queue first, was t.server.Close
 	if t.network.InterfaceMonitor() != nil {
 		netMon := t.server.Sys().NetMon.Get()
 		interfaceFinder := t.network.InterfaceFinder()
@@ -547,7 +563,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 				source := M.SocksaddrFrom(src.Addr(), src.Port())
 				destination := M.SocksaddrFrom(dst.Addr(), dst.Port())
 				packetConn := bufio.NewUnbindPacketConnWithAddr(conn, destination)
-				t.NewPacketConnectionEx(ctx, packetConn, source, destination, nil)
+				t.newInboundPacketConnectionLx(ctx, packetConn, source, destination) // lx: SPEC 179
 			}, true
 		}
 	}
@@ -817,7 +833,7 @@ func (t *Endpoint) DialContext(ctx context.Context, network string, destination 
 		t.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
 	if !t.started.Load() {
-		return nil, E.New("Tailscale is not ready yet")
+		return nil, t.notReadyLx() // lx: SPEC 175
 	}
 	// lx:begin tailscale-toggle
 	if err := t.checkEnabled(); err != nil {
@@ -886,7 +902,7 @@ func (t *Endpoint) DialContext(ctx context.Context, network string, destination 
 
 func (t *Endpoint) listenPacketWithAddress(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if !t.started.Load() {
-		return nil, E.New("Tailscale is not ready yet")
+		return nil, t.notReadyLx() // lx: SPEC 175
 	}
 	if t.systemDialer != nil {
 		return t.systemDialer.ListenPacket(ctx, destination)
@@ -1138,7 +1154,7 @@ func (t *peerDNSQueryHandler) HandlePeerDNSQuery(ctx context.Context, query []by
 		}
 		return nil, err
 	}
-	compressedResponse := *response
+	compressedResponse := response.Copy()
 	compressedResponse.Compress = true
 	return compressedResponse.Pack()
 }

@@ -108,7 +108,7 @@ jobs:
         run: |
           # Only our downstream files — never the whole upstream tree.
           # Generated *.pb.go are excluded (machine output, not hand-edited).
-          files=$(git ls-files '*.go' | grep -E 'v2rayxhttp|_xhttp|_awg|_lx(_test)?\.go|_command_lx|^lxd/|trusttunnel' | grep -v '\.pb\.go' || true)
+          files=$(git ls-files '*.go' | grep -E 'v2rayxhttp|_xhttp|_awg|_lx(_test)?\.go|_command_lx|^lxd/|trusttunnel|^protocol/impair/|lx_impair' | grep -v '\.pb\.go' || true)
           echo "checking:"; echo "$files"
           if [ -n "$files" ]; then
             bad=$(gofmt -l $files)
@@ -132,17 +132,47 @@ jobs:
             -tags "${BASE_TAGS},with_xhttp,with_awg,with_lx_command,with_lxd" \
             ./lxd/ ./cmd/sing-box/
 
+      # SPEC 181/183: the tests with real owners (chown, another uid) run as
+      # root and skip otherwise. The test binaries are built as the runner's
+      # user (its PATH and build cache stay its own) and only run under sudo,
+      # each in its package directory as go test would.
+      - name: go test (lxd owners, root)
+        run: |
+          go test -c -o "$RUNNER_TEMP/lxd.test" \
+            -ldflags "-checklinkname=0" \
+            -tags "${BASE_TAGS},with_xhttp,with_awg,with_lx_command,with_lxd" \
+            ./lxd/
+          go test -c -o "$RUNNER_TEMP/tailscale.test" \
+            -ldflags "-checklinkname=0" \
+            -tags "${BASE_TAGS},with_lx_command" \
+            ./protocol/tailscale/
+          (cd lxd && sudo "$RUNNER_TEMP/lxd.test" -test.count=1 -test.v -test.run 'Root|Taildrop|Trust|DaemonDirs')
+          (cd protocol/tailscale && sudo "$RUNNER_TEMP/tailscale.test" -test.count=1 -test.v -test.run 'Taildrop')
+
+      - name: go test (HTTP outbound, race)
+        run: go test -race -count=1 ./protocol/http/
+
       # StartConnectionTest (SPEC 139): the trace holder, the handler, the
       # libbox client and every package that carries a `// lx: SPEC 139` stage
       # insertion or an IsProbe guard. The common/tls suite runs minutes under
       # -race, so only its REALITY verdict and lx tests run, without -race.
+      # The group's other lx code (SPEC 054/125/138) rides along: the tracker's node
+      # column (common/trafficcontrol) and the probe history (common/urltest), and
+      # the handshake bounds of the proxy nodes the self-heal relies on: SPEC 161
+      # (common/lxhandshake, socks; ours again since SPEC 171) and the guard of
+      # upstream's httpupgrade bound.
+      # route rides along for the SPEC 167 rule-match counters, whose real half
+      # is behind with_lx_command (the route step below runs the stub half), and
+      # protocol/tun for the auto_redirect queue's mark (SPEC 167 П3а).
       - name: go test (SPEC 139 connection test, race)
         run: |
           go test -race -count=1 \
             -ldflags "-checklinkname=0" \
             -tags "${BASE_TAGS},with_xhttp,with_awg,with_lx_command,with_lxd,with_lx_chain" \
-            ./common/lxtrace/ ./common/lxdatagram/ ./common/dialer/ ./daemon/ ./experimental/libbox/ \
-            ./dns/ ./dns/transport/ ./dns/transport/fakeip/ ./dns/transport/quic/ ./dns/transport/group/ ./protocol/group/ ./protocol/chain/ \
+            ./common/lxtrace/ ./common/lxdatagram/ ./common/stun/ ./common/dialer/ ./daemon/ ./experimental/libbox/ ./route/ \
+            ./dns/ ./dns/transport/ ./dns/transport/fakeip/ ./dns/transport/quic/ ./dns/transport/group/ ./protocol/dns/ ./service/resolved/ ./protocol/group/ ./protocol/chain/ \
+            ./common/trafficcontrol/ ./common/urltest/ ./protocol/tun/ \
+            ./common/lxhandshake/ ./protocol/socks/ ./transport/v2rayhttpupgrade/ \
             ./protocol/masque/... ./protocol/hysteria2/ ./protocol/tuic/ ./transport/v2rayxhttp/ ./lx-test/conntest/
           go test -count=1 \
             -ldflags "-checklinkname=0" \
@@ -169,6 +199,16 @@ jobs:
             -tags "${BASE_TAGS},with_trusttunnel" \
             ./transport/trusttunnel/ ./protocol/trusttunnel/
 
+      # impair test outbound (SPEC 164, FEATURE 020): the link model on a fake
+      # clock and the loopback integration tests (rate, delay, loss, outages,
+      # reset, Close flush, chains, the shared bottleneck) over a live box.
+      - name: go test (impair, race)
+        run: |
+          go test -race -count=1 \
+            -ldflags "-checklinkname=0" \
+            -tags "${BASE_TAGS},with_lx_impair" \
+            ./protocol/impair/
+
       # lx.sniff_guard (SPEC 060, FEATURE 019): the label store, the outbound
       # wrapper, the option block and the box-level load checks. The seams run
       # in the steps above (common/tls -run Lx, lxdatagram, dialer, masque,
@@ -184,7 +224,15 @@ jobs:
           go test -count=1 \
             -ldflags "-checklinkname=0" \
             -tags "${BASE_TAGS},with_xhttp,with_awg,with_lx_command,with_lxd,with_lx_chain,with_trusttunnel" \
-            -run 'SniffGuard|ApplyLXOptions' .
+            -run 'SniffGuard|ApplyLXOptions|BoxClose' .
+
+      # SPEC 174: the rule-set viewer reads sing's domain set through a
+      # mirror of its layout; TestLXDomainSetMirror is the guard that a sing
+      # bump did not move the fields. The libbox export only has to build.
+      - name: go test (rule-set inspection, race)
+        run: |
+          go test -race -count=1 ./common/srs/
+          go build -ldflags "-checklinkname=0" -tags "${BASE_TAGS},with_lx_command" ./experimental/libbox/
 
       # WireGuard endpoint (transport + protocol), the router's lx mechanisms
       # (idle-suspend tick, shutdown quiesce, reference manager) and the
@@ -212,6 +260,18 @@ jobs:
             -ldflags "-checklinkname=0" \
             -tags "${BASE_TAGS},with_awg,with_lx_idle_suspend" \
             ./lx-test/startclose/
+
+      # The sing-tun fork is a module of its own, so no step above reaches its
+      # tests. SPEC 040: the accept loop of the system stack must survive both
+      # a killed listener and descriptor exhaustion. Linux is the platform that
+      # matters here — it keeps the pending connection queued on EMFILE, which
+      # is what made the loop spin on the lex router (2026-12-01); darwin drops
+      # it. SPEC 173: the log lines of the rp_filter save and restore around
+      # auto-redirect. Only the lx tests run: the upstream suite of the fork is
+      # not ours to gate.
+      - name: go test (sing-tun fork, SPEC 040 accept loop, SPEC 173 rp_filter log, race)
+        working-directory: submodules/sing-tun
+        run: go test -race -count=1 -v -run 'TestSystemAcceptLoop|TestRPFilterLog' .
 
   # SPEC 103 §4.2 p. 9: the Windows service code runs its tests on Windows —
   # the handler, the command line round trip, the file-level half of the

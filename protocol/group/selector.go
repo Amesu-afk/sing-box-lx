@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -60,10 +59,13 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 	if len(outbound.tags) == 0 {
 		return nil, E.New("missing tags")
 	}
-	for i, tag := range outbound.tags {
-		if slices.Contains(outbound.tags[:i], tag) {
+	tagSet := make(map[string]struct{}, len(outbound.tags))
+	for _, tag := range outbound.tags {
+		_, loaded := tagSet[tag]
+		if loaded {
 			return nil, E.New("duplicate tag: ", tag)
 		}
+		tagSet[tag] = struct{}{}
 	}
 	return outbound, nil
 }
@@ -127,12 +129,12 @@ func (s *Selector) AttachConnection(closer io.Closer) func() {
 	return s.interruptGroup.Add(closer, true)
 }
 
-func (s *Selector) References() []string {
+func (s *Selector) References() ([]string, []string) {
 	selected := s.selected.Load()
 	if selected == nil {
-		return s.tags[:1]
+		return s.tags[:1], nil
 	}
-	return []string{selected.Tag()}
+	return []string{selected.Tag()}, nil
 }
 
 func (s *Selector) SelectOutbound(tag string) bool {
@@ -140,10 +142,9 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	if !loaded {
 		return false
 	}
-	if s.selected.Load() == detour {
+	if s.selected.Swap(detour) == detour {
 		return true
 	}
-	s.selected.Store(detour)
 	invalidateReachability(s.ctx) // lx: SPEC 020 — active selection changed
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
@@ -163,12 +164,12 @@ func (s *Selector) SelectOutbound(tag string) bool {
 
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	// lx:begin chain
-	// SPEC 073: внутри цепочки выбранный узел подменяется его звеном для хопа.
-	selected, err := adapter.ResolveChainLeaf(ctx, s.selected.Load())
+	// SPEC 165: носитель соединения (SPEC 060) и выбранный direct под хопом цепочки.
+	leafCtx, selected, err := adapter.ResolveChainLeaf(ctx, s.selected.Load())
 	if err != nil {
 		return nil, err
 	}
-	conn, err := selected.DialContext(ctx, network, destination)
+	conn, err := selected.DialContext(leafCtx, network, destination)
 	// lx:end chain
 	if err != nil {
 		return nil, err
@@ -178,11 +179,11 @@ func (s *Selector) DialContext(ctx context.Context, network string, destination 
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	// lx:begin chain
-	selected, err := adapter.ResolveChainLeaf(ctx, s.selected.Load())
+	leafCtx, selected, err := adapter.ResolveChainLeaf(ctx, s.selected.Load())
 	if err != nil {
 		return nil, err
 	}
-	conn, err := selected.ListenPacket(ctx, destination)
+	conn, err := selected.ListenPacket(leafCtx, destination)
 	// lx:end chain
 	if err != nil {
 		return nil, err

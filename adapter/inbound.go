@@ -60,6 +60,11 @@ type InboundContext struct {
 	RouteOutbound string
 	OutboundChain []Outbound
 
+	// lx: SPEC 138 — the node a per-connection group picked, shared by every copy
+	ActualOutboundLx *ActualOutboundLx
+	// lx: SPEC 167 — judged in the auto_redirect queue, not in the TUN
+	PreMatchQueueLx bool
+
 	// sniffer
 
 	Protocol      string
@@ -86,10 +91,8 @@ type InboundContext struct {
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
 
-	NetworkStrategy     *C.NetworkStrategy
-	NetworkType         []C.InterfaceType
-	FallbackNetworkType []C.InterfaceType
-	FallbackDelay       time.Duration
+	NetworkStrategy *C.NetworkStrategy
+	FallbackDelay   time.Duration
 
 	DestinationAddresses                []netip.Addr
 	DNSResponse                         *dns.Msg

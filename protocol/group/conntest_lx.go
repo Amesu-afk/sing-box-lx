@@ -24,19 +24,17 @@ import (
 
 // mode reports the selection mode, as URLTest.Mode does.
 func (g *URLTestGroup) mode() string {
-	if g.balancer != nil {
-		return C.URLTestModeRoundRobin
-	}
-	if g.failover {
-		return C.URLTestModeFailover
-	}
-	return C.URLTestModeLeastTest
+	return g.pol().mode()
 }
 
 // traceGroup writes the `group` stage of one pick and ends it at once: the
 // dial of the selected node is its sibling, not its child. fallbackFor names
-// the node whose failed dial led to this pick (SPEC 054), empty otherwise.
-func (g *URLTestGroup) traceGroup(ctx context.Context, selected adapter.Outbound, fallbackFor string) {
+// the node whose failed dial led to this pick (the second attempt of SPEC 168),
+// empty otherwise.
+// network is the network of the pick: a nested group is followed to its leaf
+// for that network, so a UDP pick names the node UDP goes through (SPEC 139
+// §3.5, criterion 15).
+func (g *URLTestGroup) traceGroup(ctx context.Context, network string, selected adapter.Outbound, fallbackFor string) {
 	if selected == nil || lxtrace.From(ctx) == nil {
 		return
 	}
@@ -46,7 +44,7 @@ func (g *URLTestGroup) traceGroup(ctx context.Context, selected adapter.Outbound
 	}
 	stage.Attr("type", C.TypeURLTest)
 	stage.Attr("mode", g.mode())
-	realTag := RealTag(selected, N.NetworkTCP)
+	realTag := RealTag(selected, N.NetworkName(network))
 	stage.Attr("selected", realTag)
 	if selected.Tag() != realTag {
 		// a nested group: selected is its live leaf, member the group itself
@@ -80,11 +78,13 @@ func (g *URLTestGroup) traceGroup(ctx context.Context, selected adapter.Outbound
 	stage.End(nil)
 }
 
-// balancedPicked is the round_robin tail of selectBalanced: the `group` stage,
-// then the Now() update, which a probe skips.
-func (g *URLTestGroup) balancedPicked(ctx context.Context, selected adapter.Outbound) {
+// balancedPicked is the round_robin tail of selectBalanced: the pick goes into
+// the connection's SPEC 138 cell, where the connection list reads it; then the
+// `group` stage, then the Now() update, which a probe skips.
+func (g *URLTestGroup) balancedPicked(ctx context.Context, network string, selected adapter.Outbound) {
+	adapter.RecordPickLx(ctx, g.groupTag, selected)
 	if lxtrace.From(ctx) != nil {
-		g.traceGroup(ctx, selected, "")
+		g.traceGroup(ctx, network, selected, "")
 		if lxtrace.IsProbe(ctx) {
 			return
 		}
@@ -92,22 +92,35 @@ func (g *URLTestGroup) balancedPicked(ctx context.Context, selected adapter.Outb
 	g.lastSelected.Store(selected.Tag())
 }
 
-// penaltyResetOnDial is the SPEC 054 "proof of life" of a successful dial; a
-// probe leaves the penalties as they are.
-func (g *URLTestGroup) penaltyResetOnDial(ctx context.Context, tag string) {
-	if lxtrace.IsProbe(ctx) {
-		return
-	}
-	g.penaltyReset(tag)
+// balancedRetrying writes the `group` stage of the SPEC 138 retry through
+// another slot before its dial: it names the node whose dial failed in
+// fallback_for, as the second attempt of SPEC 168 does.
+func (g *URLTestGroup) balancedRetrying(ctx context.Context, network string, selected adapter.Outbound, failed string) {
+	g.traceGroup(ctx, network, selected, failed)
 }
 
-// deleteHistoryOnDialError is the upstream reaction of least_test to a failed
-// dial (drop the node's URL test history); a probe keeps the history.
-func (g *URLTestGroup) deleteHistoryOnDialError(ctx context.Context, tag string) {
-	if lxtrace.IsProbe(ctx) {
+// balancedRetried records an opened SPEC 138 retry: its node replaces the first
+// one in the connection's cell and in Now() (a probe leaves Now() alone). A retry
+// that did not open is not recorded: the first node stays.
+func (g *URLTestGroup) balancedRetried(ctx context.Context, selected adapter.Outbound) {
+	adapter.RecordPickLx(ctx, g.groupTag, selected)
+	if lxtrace.From(ctx) != nil && lxtrace.IsProbe(ctx) {
 		return
 	}
-	g.history.DeleteURLTestHistory(tag)
+	g.lastSelected.Store(selected.Tag())
+}
+
+// deleteHistoryOnDialError is the upstream reaction to a failed dial: drop the
+// URL test history of the node's leaf (RealTag, upstream 37fffa325), after which
+// the caller re-selects. No mode of the fork takes it any more — a dial error
+// alone proves nothing (SPEC 019 v2, SPEC 138, SPEC 168 I8) — and a probe never
+// does. It reports whether the history went.
+func (g *URLTestGroup) deleteHistoryOnDialError(ctx context.Context, network string, leaf string) bool {
+	if lxtrace.IsProbe(ctx) || !g.pol().erasesOnDialError(ctx, network) {
+		return false
+	}
+	g.history.DeleteURLTestHistory(leaf)
+	return true
 }
 
 // rotate advances the round_robin counter (sticky off) and returns the step to

@@ -27,3 +27,6 @@ AGENTS.md
 /.gocache/
 /.gomodcache/
 /.gotmp/
+
+# Project management (AI PM): card, board, decisions — never commit
+.aipm/

@@ -16,8 +16,7 @@ import (
 
 // lx: SPEC 139 §5.7 — a connection test reads the group state but never writes
 // it: a failed probe dial leaves penalties, history and the selection as they
-// were, while still taking the production fallback path. Mirrors
-// TestPenaltyFailoverDial.
+// were, while still taking the production second attempt (SPEC 168, W4).
 
 func probeTrace() (context.Context, *lxtrace.Trace) {
 	trace := lxtrace.New(lxtrace.Options{Probe: true})
@@ -29,7 +28,7 @@ func TestProbeDialLeavesPenaltiesUntouched_LX(t *testing.T) {
 	alive := &penaltyDialNode{tag: "alive", addr: "server"}
 	g := newPenaltyTestGroup(t, []*penaltyDialNode{dead, alive}, map[string]uint16{"dead": 10, "alive": 50})
 	g.groupTag = "auto"
-	g.selectedOutboundTCP = dead
+	g.selectedOutboundTCP.Store(dead)
 	s := &URLTest{outbound: g.outbound, logger: log.NewNOPFactory().NewLogger("test"), group: g}
 
 	ctx, trace := probeTrace()
@@ -38,8 +37,8 @@ func TestProbeDialLeavesPenaltiesUntouched_LX(t *testing.T) {
 		t.Fatal("the probe must take the fallback path: ", err)
 	}
 	conn.Close()
-	if alive.dials != 1 {
-		t.Fatalf("the probe still dials the fallback once, got %d", alive.dials)
+	if alive.dials.Load() != 1 {
+		t.Fatalf("the probe still dials the fallback once, got %d", alive.dials.Load())
 	}
 	if g.penaltyOf("dead") != 0 || g.penaltyOf("alive") != 0 {
 		t.Fatalf("a probe must not touch penalties: dead=%d alive=%d", g.penaltyOf("dead"), g.penaltyOf("alive"))
@@ -47,7 +46,7 @@ func TestProbeDialLeavesPenaltiesUntouched_LX(t *testing.T) {
 	if g.history.LoadURLTestHistory("dead") == nil {
 		t.Fatal("a probe must not delete the failed node's history")
 	}
-	if g.selectedOutboundTCP != adapter.Outbound(dead) {
+	if g.selectedOutboundTCP.Load() != adapter.Outbound(dead) {
 		t.Fatal("a probe must not move the selection")
 	}
 
@@ -62,22 +61,27 @@ func TestProbeDialLeavesPenaltiesUntouched_LX(t *testing.T) {
 		t.Fatalf("want the pick and the fallback pick as group stages, got %+v", summary.Stages)
 	}
 	if groups[0].Subject != "auto" || groups[0].Result != lxtrace.OK ||
-		stageAttr(groups[0], "mode") != C.URLTestModeLeastTest || stageAttr(groups[0], "selected") != "dead" {
+		stageAttr(groups[0], "mode") != C.URLTestModeFastest || stageAttr(groups[0], "selected") != "dead" {
 		t.Fatalf("unexpected pick stage: %+v", groups[0])
 	}
 	if stageAttr(groups[1], "selected") != "alive" || stageAttr(groups[1], "fallback_for") != "dead" {
 		t.Fatalf("unexpected fallback stage: %+v", groups[1])
 	}
 
-	// Control: the same failure without a probe applies the SPEC 054 side effects.
-	alive.dials = 0
+	// Control: the same failure without a probe gives the penalty (SPEC 168, S5);
+	// the selection and the history stay (I8, I9).
+	alive.dials.Store(0)
+	g.checking.Store(true) // no complaint run
 	conn, err = s.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddrHostPort("example.org", 443))
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.Close()
-	if g.penaltyOf("dead") != 1 || g.history.LoadURLTestHistory("dead") != nil || g.selectedOutboundTCP != adapter.Outbound(alive) {
-		t.Fatal("a production dial must penalize, drop the history and move the selection")
+	if g.penaltyOf("dead") != 1 || g.selectedOutboundTCP.Load() != adapter.Outbound(dead) {
+		t.Fatal("a production dial penalizes and keeps the selection")
+	}
+	if g.history.LoadURLTestHistory("dead") == nil {
+		t.Fatal("a failed dial keeps the history (I8)")
 	}
 }
 

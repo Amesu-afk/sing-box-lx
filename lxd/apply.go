@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/daemon"
+	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -76,10 +77,11 @@ func execSelfCheck(ctx context.Context, configPath string) error {
 type applyOutcome int
 
 const (
-	applyApplied  applyOutcome = iota
-	applyRejected              // config failed validation — the instance was never touched
-	applyFailed                // the swap failed at Start time (with or without rollback)
-	applyError                 // infrastructure failure (disk, state store) — not a config verdict
+	applyApplied     applyOutcome = iota
+	applyRejected                 // config failed validation — the instance was never touched
+	applyFailed                   // the swap failed at Start time (with or without rollback)
+	applyError                    // infrastructure failure (disk, state store) — not a config verdict
+	applyUnavailable              // a folder the start needs is not trusted (SPEC 183 §3.3): 503, nothing touched
 )
 
 type applyResult struct {
@@ -92,8 +94,10 @@ type controller struct {
 	service   reloader
 	store     *store
 	resources *resourceStore // nil until SPEC 063 wiring; guards handle absence
-	validate  validateFunc
-	clients   *clientRegistry // nil when TLS/mTLS is disabled
+	// ruleSetConfirmTimeout overrides defaultRuleSetConfirmTimeout (tests).
+	ruleSetConfirmTimeout time.Duration
+	validate              validateFunc
+	clients               *clientRegistry // nil when TLS/mTLS is disabled
 	// serverFingerprint and advertiseAddr build enrollment invites; set only
 	// when TLS is enabled.
 	serverFingerprint string
@@ -103,11 +107,37 @@ type controller struct {
 	// before the listener starts): clients discover the daemon's home and
 	// version instead of hard-coding paths on their side.
 	infoStateDir string
+	// workDir is the process's working directory, against which the core
+	// resolves a relative path of the config (SPEC 176 §3.2).
+	workDir string
 	// infoResourcesDir is the absolute <state_dir>/resources — the base the
 	// resource REST plane reports in `path`, so a client copies it verbatim
 	// into a config's `type: local, path:` (SPEC 063; absolute by owner
 	// decision, matching /admin/info.state_dir).
 	infoResourcesDir string
+	// The daemon's other directories (SPEC 180 §3), absolute: the core's
+	// working directory, the Tailscale zone, the received Taildrop files.
+	infoCoreDir      string
+	infoTailscaleDir string
+	infoTaildropDir  string
+	// taildrop is tailscale.taildrop_dir and taildrop_owner after the start
+	// checks (SPEC 181): whether Taildrop is off and who owns the files.
+	taildrop taildropRoot
+	// paths holds the functions that are off for a folder that is not
+	// trusted (SPEC 183); nil-safe.
+	paths *pathGate
+	// coreDirPending: the process did not enter core.dir at start (SPEC 183
+	// §4.6); the first start of the core whose check passes enters it.
+	// Guarded by applyAccess.
+	coreDirPending bool
+	// tailscaleGCOff is tailscale.state_gc: false (SPEC 180 §6).
+	tailscaleGCOff bool
+	// convertedConfig is daemon.json read in the old form, written in
+	// sections when the core first reaches started (SPEC 180 §7.1); nil
+	// once written or when there is nothing to write.
+	convertedConfig *DaemonConfig
+	// coreLog bounds the core's own log file (SPEC 180 §5); nil = none.
+	coreLog *coreLogRotator
 	// infoLogPath is the ACTUAL rotated-log path the daemon writes (daemon.json
 	// log_file override included). Empty = no log file at all (a dev/terminal
 	// run) — /admin/info then advertises none and /admin/logs answers 404.
@@ -142,6 +172,10 @@ type controller struct {
 	// are configured, and the routes are registered only when it is set.
 	commands *commandRunner
 
+	// tailscaleGC collects unused Tailscale state directories (SPEC 176);
+	// nil = no collection (unit tests that do not need it).
+	tailscaleGC *tailscaleGC
+
 	// hooks runs the admin's lifecycle scripts (SPEC 135); nil when the
 	// platform has none — every call on a nil runner is a no-op.
 	hooks *hookRunner
@@ -157,6 +191,11 @@ type controller struct {
 	running          bool
 	lastError        string
 	interruptedApply bool
+	// The record of the last exit on the core close deadline (under
+	// stateAccess), and the deadline itself; a nil deadline arms none (unit
+	// tests of the pipeline). SPEC 182.
+	coreCloseTimeout *coreCloseTimeout
+	closeDeadline    *closeDeadline
 }
 
 func contentSHA(content string) string {
@@ -174,6 +213,55 @@ func (c *controller) setActive(content string, lastError string) {
 	c.running = true
 	c.lastError = lastError
 	c.stateAccess.Unlock()
+	// G1 of the Tailscale state collection (SPEC 176): every caller has just
+	// applied a config, under applyAccess.
+	c.tailscaleGCApplied()
+	c.writeConvertedConfig()
+	if c.coreLog != nil {
+		c.coreLog.follow(c.coreLogPath(content))
+	}
+}
+
+// convertedConfigIdleDelay: a daemon whose core is not to start writes the
+// converted daemon.json after this much running time (SPEC 180 §7.1).
+const convertedConfigIdleDelay = time.Minute
+
+// writeConvertedConfigLater writes the converted daemon.json after delay
+// when the core has not started and is not failing: no last-good, or the
+// recorded run-state is stopped. A core that failed keeps the old file for
+// the rollback of `lxd update`.
+func (c *controller) writeConvertedConfigLater(ctx context.Context, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+	c.applyAccess.Lock()
+	defer c.applyAccess.Unlock()
+	c.stateAccess.Lock()
+	failing := c.lastError != ""
+	c.stateAccess.Unlock()
+	if !failing {
+		c.writeConvertedConfig()
+	}
+}
+
+// writeConvertedConfig writes daemon.json in sections the first time the
+// core has started (SPEC 180 §7.1): until then the old file stays on disk, so
+// a rollback of `lxd update` to the old binary finds the file it can read.
+func (c *controller) writeConvertedConfig() {
+	config := c.convertedConfig
+	if config == nil {
+		return
+	}
+	c.convertedConfig = nil
+	if err := WriteConvertedDaemonConfig(c.infoStateDir, *config); err != nil {
+		log.Warn("lxd: daemon.json: converted in memory only: ", err)
+		return
+	}
+	log.Info("lxd: daemon.json converted to sections (", strings.Join(config.Moved, ", "), "); the previous file is ", daemonConfigBackupFile)
 }
 
 // setFatal records a swap that left no running instance behind: active
@@ -186,6 +274,9 @@ func (c *controller) setFatal(err error) {
 	c.running = false
 	c.lastError = err.Error()
 	c.stateAccess.Unlock()
+	if c.coreLog != nil {
+		c.coreLog.follow("")
+	}
 }
 
 // Apply runs the full pipeline: stage → validate (subprocess, instance
@@ -198,8 +289,17 @@ func (c *controller) Apply(ctx context.Context, content string) applyResult {
 	if c.closed {
 		return applyResult{Outcome: applyError, Err: E.New("daemon is shutting down")}
 	}
+	if err := c.coreDirReady(); err != nil {
+		return applyResult{Outcome: applyUnavailable, Err: err}
+	}
 
-	candidatePath, err := c.store.StageCandidate(content)
+	// The core gets the config with the Tailscale paths set (SPEC 176 §3), and
+	// the check sees that very text; everything stored stays the client's.
+	coreContent, err := c.coreContent(content)
+	if err != nil {
+		return applyResult{Outcome: applyRejected, Err: err}
+	}
+	candidatePath, err := c.store.StageCandidate(coreContent)
 	if err != nil {
 		// A disk failure is not a config verdict — surface it as such, not 422.
 		return applyResult{Outcome: applyError, Err: E.Cause(err, "stage candidate")}
@@ -228,7 +328,19 @@ func (c *controller) Apply(ctx context.Context, content string) applyResult {
 			return applyResult{Outcome: applyFailed, Err: err}
 		}
 	}
-	if err = c.service.StartOrReloadService(ctx, content, nil); err == nil {
+	// The nodes' folders are made now, and a folder the daemon could not
+	// make turns Taildrop off in the text the core gets (SPEC 181 §4.2).
+	if started, startErr := c.startContentLogged(content, false); startErr == nil {
+		coreContent = started
+	}
+	if err = c.startService(ctx, closeOperationApply, wasRunning, content, coreContent); err == nil {
+		c.confirmReplacedResources()
+		c.clearCoreCloseTimeout()
+		// The interrupted apply is history once an apply went through
+		// (SPEC 182 rule 11); a start or a rollback does not reset it.
+		c.stateAccess.Lock()
+		c.interruptedApply = false
+		c.stateAccess.Unlock()
 		_ = c.store.SetWasRunning(true)
 		result := applyResult{Outcome: applyApplied}
 		if saveErr := c.store.SaveLastGood(content); saveErr != nil {
@@ -243,31 +355,48 @@ func (c *controller) Apply(ctx context.Context, content string) applyResult {
 	}
 
 	applyErr := err
+	// SPEC 159: a rule-set replaced while nobody could confirm it may be what
+	// broke this start — the previous bytes go back before anything else runs.
+	reverted := c.revertReplacedResources()
 	lastGood, loaded, loadErr := c.store.LoadLastGood()
 	if loadErr != nil {
 		// Per the store contract an IO failure is not "no file" — but at this
 		// point there is no instance either way; keep the cause visible.
 		applyErr = E.Cause(applyErr, "read last-good for rollback: "+loadErr.Error())
 	}
-	if !loaded || lastGood == content {
+	if !loaded || (lastGood == content && reverted == 0) {
 		// Nothing distinct to roll back to (no last-good, or it is the very
-		// config that just failed): no running instance remains.
+		// config that just failed, over the very same resources): no running
+		// instance remains.
 		c.setFatal(applyErr)
 		c.announceFatal(previous, wasRunning, content, applyErr)
 		return applyResult{Outcome: applyFailed, Err: applyErr}
 	}
-	if rollbackErr := c.service.StartOrReloadService(ctx, lastGood, nil); rollbackErr != nil {
+	// The failed start has left no core running.
+	if rollbackErr := c.startCore(ctx, closeOperationApply, false, lastGood); rollbackErr != nil {
 		c.setFatal(rollbackErr)
 		combined := E.Cause(applyErr, "rollback also failed: "+rollbackErr.Error())
 		c.announceFatal(previous, wasRunning, lastGood, combined)
 		return applyResult{Outcome: applyFailed, Err: combined}
 	}
+	c.confirmReplacedResources()
 	// The rollback left the core running: record the intent so a daemon
 	// restart brings it back even if this was the very first apply.
 	_ = c.store.SetWasRunning(true)
 	c.setActive(lastGood, applyErr.Error())
 	c.announceSwap(hookOrigin{reason: hookReasonRollback, client: origin.client}, previous, wasRunning, applyErr.Error())
 	return applyResult{Outcome: applyFailed, RolledBack: true, Err: applyErr}
+}
+
+// startCore starts or reloads the core with content, the Tailscale paths
+// set (SPEC 176 §3). operation and coreLive label its closes for the
+// deadline (see startService).
+func (c *controller) startCore(ctx context.Context, operation string, coreLive bool, content string) error {
+	coreContent, err := c.startContent(content)
+	if err != nil {
+		return err
+	}
+	return c.startService(ctx, operation, coreLive, content, coreContent)
 }
 
 // tunNames is the live box's answer to "what are the tun interfaces called";
@@ -322,9 +451,11 @@ func (c *controller) announceFatal(previous coreFacts, wasRunning bool, failedCo
 
 // resourceReferenced reports whether a config that must not lose the resource
 // `name` currently references it — the active (running) config or the persisted
-// last-good. It gates PUT/DELETE (SPEC 063 guard B2): a named resource is
-// mutable, so overwriting or deleting one a live-or-recoverable config points at
-// would make a config rollback partial (text reverts, bytes do not).
+// last-good. It gates DELETE outright and PUT for anything but a verified
+// rule-set (SPEC 063 guard B2, narrowed by SPEC 159): a named resource is
+// mutable, so deleting one a live-or-recoverable config points at, or
+// overwriting it with bytes nobody checked, could leave that config unable to
+// start.
 //
 // Called under applyAccess so it cannot race an apply that adds a reference:
 // either the apply's new activeContent is already visible here, or this check
@@ -335,11 +466,10 @@ func (c *controller) announceFatal(previous coreFacts, wasRunning bool, failedCo
 // answer "referenced" for a free name, which only ever costs an over-eager 409
 // — never a silently broken rollback, the failure that actually matters.
 func (c *controller) resourceReferenced(name string) (bool, error) {
-	token := "/resources/" + name
 	c.stateAccess.Lock()
 	active := c.activeContent
 	c.stateAccess.Unlock()
-	if strings.Contains(active, token) {
+	if referencesResource(active, name) {
 		return true, nil
 	}
 	lastGood, loaded, err := c.store.LoadLastGood()
@@ -348,15 +478,32 @@ func (c *controller) resourceReferenced(name string) (bool, error) {
 		// could green-light a delete that a recoverable config depends on.
 		return false, E.Cause(err, "read last-good for reference check")
 	}
-	if loaded && strings.Contains(lastGood, token) {
+	if loaded && referencesResource(lastGood, name) {
 		return true, nil
 	}
 	return false, nil
 }
 
+// referencesResource is the substring test behind resourceReferenced. A
+// Windows path reaches a config with backslashes, written `\\` in the JSON
+// text, so separators are folded to `/` before the match — without that the
+// guard never fired for a config written with native Windows paths.
+func referencesResource(content string, name string) bool {
+	if strings.ContainsRune(content, '\\') {
+		content = strings.ReplaceAll(content, `\\`, "/")
+		content = strings.ReplaceAll(content, `\`, "/")
+	}
+	return strings.Contains(content, "/resources/"+name)
+}
+
 // Rollback re-applies last-good directly, skipping validation: it is the
 // emergency path and its content already passed the pipeline once.
 func (c *controller) Rollback(ctx context.Context) (applyResult, bool) {
+	return c.rollbackAs(ctx, closeOperationRollback)
+}
+
+// rollbackAs is Rollback with the operation the close deadline names.
+func (c *controller) rollbackAs(ctx context.Context, operation string) (applyResult, bool) {
 	c.applyAccess.Lock()
 	defer c.applyAccess.Unlock()
 	if c.closed {
@@ -371,6 +518,9 @@ func (c *controller) Rollback(ctx context.Context) (applyResult, bool) {
 	if !loaded {
 		return applyResult{}, false
 	}
+	if err := c.coreDirReady(); err != nil {
+		return applyResult{Outcome: applyUnavailable, Err: err}, true
+	}
 	// With a live core this is a reload of last-good (post_reload, reason
 	// rollback); without one it is a start (pre_start gate, post_start).
 	origin := hookOriginFrom(ctx)
@@ -384,11 +534,19 @@ func (c *controller) Rollback(ctx context.Context) (applyResult, bool) {
 			return applyResult{Outcome: applyFailed, Err: err}, true
 		}
 	}
-	if err := c.service.StartOrReloadService(ctx, lastGood, nil); err != nil {
+	err := c.startCore(ctx, operation, wasRunning, lastGood)
+	if err != nil && c.revertReplacedResources() > 0 {
+		// SPEC 159: last-good did not come up over an unconfirmed rule-set;
+		// once more over the bytes it is known to start with.
+		err = c.startCore(ctx, operation, false, lastGood)
+	}
+	if err != nil {
 		c.setFatal(err)
 		c.announceFatal(previous, wasRunning, lastGood, err)
 		return applyResult{Outcome: applyFailed, Err: err}, true
 	}
+	c.confirmReplacedResources()
+	c.clearCoreCloseTimeout()
 	_ = c.store.SetWasRunning(true)
 	c.setActive(lastGood, "")
 	c.announceSwap(origin, previous, wasRunning, "")
@@ -400,7 +558,7 @@ func (c *controller) Rollback(ctx context.Context) (applyResult, bool) {
 // independently of which config is loaded. Returns false when there is no
 // last-good to start from.
 func (c *controller) Start(ctx context.Context) (applyResult, bool) {
-	return c.Rollback(ctx)
+	return c.rollbackAs(ctx, closeOperationStart)
 }
 
 // Stop tears the core instance down while the daemon, its control channel and
@@ -419,7 +577,7 @@ func (c *controller) stopFrom(origin hookOrigin) error {
 	}
 	previous, wasRunning := c.liveFacts()
 	_ = c.store.SetWasRunning(false)
-	if err := c.service.CloseService(); err != nil {
+	if err := (labelledService{control: c, operation: closeOperationStop}).CloseService(); err != nil {
 		return err
 	}
 	c.stateAccess.Lock()
@@ -428,6 +586,9 @@ func (c *controller) stopFrom(origin hookOrigin) error {
 	c.activeSHA = ""
 	c.lastError = ""
 	c.stateAccess.Unlock()
+	if c.coreLog != nil {
+		c.coreLog.follow("")
+	}
 	if wasRunning {
 		c.hooks.postStop(origin, previous, "")
 	}

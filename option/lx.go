@@ -2,6 +2,7 @@ package option
 
 import (
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/schema"
@@ -21,11 +22,17 @@ type LXOptions struct {
 	MASQUE *LXMASQUEOptions `json:"masque,omitempty"`
 	// TrustTunnel holds the trusttunnel outbound knobs (lx: SPEC 133).
 	TrustTunnel *LXTrustTunnelOptions `json:"trusttunnel,omitempty"`
-	// MTUAlign is the path-MTU alignment policy for nodes above IP tunnels
-	// (lx: SPEC 120): a mode string, or an object with the mode and the tags
-	// to leave alone. Absent = "clamp".
-	MTUAlign   *LXMTUAlign          `json:"mtu_align,omitempty"`
-	SniffGuard *LXSniffGuardOptions `json:"sniff_guard,omitempty"` // lx: SPEC 060
+	// Detour is what the core does to a node that dials through `detour`
+	// (lx: SPEC 165): the path-MTU alignment of SPEC 120 and the strip.
+	Detour *LXDetour `json:"detour,omitempty"`
+	// MovedMTUAlign is lx.mtu_align, moved to lx.detour.mtu_align (SPEC 165):
+	// any value fails the load.
+	MovedMTUAlign *LXMovedMTUAlign     `json:"mtu_align,omitempty"`
+	SniffGuard    *LXSniffGuardOptions `json:"sniff_guard,omitempty"` // lx: SPEC 060
+	// ImpairProfiles are named link templates of the impair test outbound
+	// (lx: SPEC 164), shared by every impair of the config; checked by the
+	// outbounds that use them.
+	ImpairProfiles map[string]ImpairProfile `json:"impair_profiles,omitempty"`
 	// QUICSniffDecoy is removed (lx: SPEC 060): any value fails the load.
 	QUICSniffDecoy *LXRemovedQUICSniffDecoy `json:"quic_sniff_decoy,omitempty"`
 	// AWGMasquerade is removed (lx: SPEC 153 → 060): any value fails the load.
@@ -43,6 +50,9 @@ func (o *LXOptions) UnmarshalJSON(content []byte) error {
 		}
 		if _, present := keys["awg_masquerade"]; present {
 			return E.New(errLXAWGMasqueradeRemoved)
+		}
+		if _, present := keys["mtu_align"]; present {
+			return E.New(lxDetourRemovedMTUAlign)
 		}
 	}
 	return json.UnmarshalDisallowUnknownFields(content, (*lxOptionsPlain)(o))
@@ -62,23 +72,101 @@ func (o LXOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) 
 	})
 }
 
-// LXWGOptions holds the WG/AWG endpoint knobs: the three idle keys carry the
-// SPEC 020 semantics, lazy_build, build_max and build_overflow are SPEC 097.
-// All six act only in builds with with_lx_idle_suspend; without the tag the
-// router refuses them at start.
+// LXWGOptions holds the WG/AWG endpoint knobs (SPEC 098 §2.1). Only the idle
+// sub-block needs a with_lx_idle_suspend build; buffers and connected_socket
+// act in every build.
 type LXWGOptions struct {
-	// IdleSuspend is the idle threshold after which an endpoint outside the
+	Idle    *LXWGIdleOptions    `json:"idle,omitempty"`
+	Buffers *LXWGBuffersOptions `json:"buffers,omitempty"` // SPEC 158 §9
+	// ConnectedSocket connects the tunnel socket to the server address in
+	// single-peer mode (SPEC 160). Linux and Android; elsewhere it is accepted
+	// and changes nothing.
+	ConnectedSocket bool `json:"connected_socket,omitempty"`
+
+	// The flat idle keys moved into lx.wg.idle (owner 2026-11-23) with no
+	// compatibility period: any value fails the load and names the new key.
+	MovedIdleSuspend          *LXMovedWGIdleKey `json:"idle_suspend,omitempty"`
+	MovedIdleSuspendReachable *LXMovedWGIdleKey `json:"idle_suspend_reachable,omitempty"`
+	MovedIdleTeardown         *LXMovedWGIdleKey `json:"idle_teardown,omitempty"`
+	MovedLazyBuild            *LXMovedWGIdleKey `json:"lazy_build,omitempty"`
+	MovedBuildMax             *LXMovedWGIdleKey `json:"build_max,omitempty"`
+	MovedBuildOverflow        *LXMovedWGIdleKey `json:"build_overflow,omitempty"`
+}
+
+// lxWGMovedKeys maps each flat key to its name in lx.wg.idle.
+var lxWGMovedKeys = [...]struct{ old, new string }{
+	{"idle_suspend", "suspend"},
+	{"idle_suspend_reachable", "suspend_reachable"},
+	{"idle_teardown", "teardown"},
+	{"lazy_build", "lazy_build"},
+	{"build_max", "build_max"},
+	{"build_overflow", "build_overflow"},
+}
+
+// UnmarshalJSON checks the moved keys by presence, null included, so the
+// error names the exact new path; the guard type alone could not tell which
+// key it sits under.
+func (o *LXWGOptions) UnmarshalJSON(content []byte) error {
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(content, &keys) == nil {
+		for _, key := range lxWGMovedKeys {
+			if _, present := keys[key.old]; present {
+				return E.New("lx.wg.", key.old, " is moved to lx.wg.idle.", key.new)
+			}
+		}
+	}
+	return json.UnmarshalDisallowUnknownFields(content, (*lxWGOptionsPlain)(o))
+}
+
+// lxWGOptionsPlain is LXWGOptions without its methods.
+type lxWGOptionsPlain LXWGOptions
+
+func (o LXWGOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("LXWGOptions", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		err := builder.FlattenStruct(node, reflect.TypeFor[lxWGOptionsPlain]())
+		if err != nil {
+			return nil, err
+		}
+		return node, nil
+	})
+}
+
+// LXMovedWGIdleKey is the guard on a flat lx.wg idle key. LXWGOptions catches
+// the key by name first; this error is the fallback for a direct decode.
+type LXMovedWGIdleKey struct{}
+
+const errLXWGIdleKeyMoved = "the lx.wg idle keys are moved to lx.wg.idle"
+
+func (LXMovedWGIdleKey) UnmarshalJSON([]byte) error {
+	return E.New(errLXWGIdleKeyMoved)
+}
+
+func (LXMovedWGIdleKey) MarshalJSON() ([]byte, error) {
+	return nil, E.New(errLXWGIdleKeyMoved)
+}
+
+func (LXMovedWGIdleKey) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return &schema.Node{Deprecated: true}, nil
+}
+
+// LXWGIdleOptions holds the idle keys: suspend, suspend_reachable and teardown
+// carry the SPEC 020 semantics, lazy_build, build_max and build_overflow are
+// SPEC 097. All six act only in builds with with_lx_idle_suspend; without the
+// tag the router refuses them at start.
+type LXWGIdleOptions struct {
+	// Suspend is the idle threshold after which an endpoint outside the
 	// active routing tree is brought Down. 0 / absent disables the idle tick.
-	IdleSuspend badoption.Duration `json:"idle_suspend,omitempty"`
-	// IdleSuspendReachable is the longer threshold for endpoints inside the
-	// tree. Must be >= IdleSuspend and requires it.
-	IdleSuspendReachable badoption.Duration `json:"idle_suspend_reachable,omitempty"`
-	// IdleTeardown is how long an already-sleeping endpoint sleeps before its
-	// device and netstack are torn down. Absent inherits IdleSuspendReachable;
-	// an explicit "0" disables teardown, hence the pointer. Requires IdleSuspend.
-	IdleTeardown *badoption.Duration `json:"idle_teardown,omitempty"`
+	Suspend badoption.Duration `json:"suspend,omitempty"`
+	// SuspendReachable is the longer threshold for endpoints inside the
+	// tree. Must be >= Suspend and requires it.
+	SuspendReachable badoption.Duration `json:"suspend_reachable,omitempty"`
+	// Teardown is how long an already-sleeping endpoint sleeps before its
+	// device and netstack are torn down. Absent inherits SuspendReachable;
+	// an explicit "0" disables teardown, hence the pointer. Requires Suspend.
+	Teardown *badoption.Duration `json:"teardown,omitempty"`
 	// LazyBuild starts endpoints torn down and builds the device on first dial
-	// (SPEC 097). Requires IdleSuspend. An endpoint with listen_port is never
+	// (SPEC 097). Requires Suspend. An endpoint with listen_port is never
 	// lazy.
 	LazyBuild bool `json:"lazy_build,omitempty"`
 	// BuildMax caps the number of simultaneously built devices; 0 = no cap
@@ -89,6 +177,21 @@ type LXWGOptions struct {
 	// builds above the cap (SPEC 097).
 	BuildOverflow string `json:"build_overflow,omitempty"`
 }
+
+// LXWGBuffersOptions holds the tunnel buffer knobs (SPEC 158 §9.1). Both
+// fields are pointers so that a default written out is told apart from an
+// invalid zero, and canonicalizes away.
+type LXWGBuffersOptions struct {
+	// ReadDatagramCount is the number of datagrams reserved per socket read,
+	// 1–128; absent = 128, as upstream.
+	ReadDatagramCount *int `json:"read_datagram_count,omitempty"`
+	// SendByMTU sizes the buffers read from the stack by the tunnel MTU
+	// instead of 64 KiB; absent = true. false is a diagnostic switch.
+	SendByMTU *bool `json:"send_by_mtu,omitempty"`
+}
+
+// lxWGReadDatagramCountMax is the upstream batch size and the default.
+const lxWGReadDatagramCountMax = 128
 
 // LXMASQUEOptions holds the MASQUE outbound knobs.
 type LXMASQUEOptions struct {
@@ -106,61 +209,13 @@ type LXTrustTunnelOptions struct {
 	IdleTimeout badoption.Duration `json:"idle_timeout,omitempty"`
 }
 
-// The lx.mtu_align modes (lx: SPEC 120 §2.3). The parsing side of the same
+// The lx.detour.mtu_align modes (lx: SPEC 120 §2.3, moved by SPEC 165). The parsing side of the same
 // table lives in common/lxmtu, which this package must not import.
 const (
 	LXMTUAlignOff   = "off"
 	LXMTUAlignFill  = "fill"
 	LXMTUAlignClamp = "clamp"
 )
-
-type _LXMTUAlign struct {
-	Mode   string                     `json:"mode,omitempty" enum:"off,fill,clamp"`
-	Except badoption.Listable[string] `json:"except,omitempty"`
-}
-
-// LXMTUAlign is lx.mtu_align in either of its two JSON forms: a bare mode
-// string, or {"mode": …, "except": […]}. The string form is the canonical
-// output when there are no exceptions.
-type LXMTUAlign _LXMTUAlign
-
-func (o LXMTUAlign) MarshalJSON() ([]byte, error) {
-	if len(o.Except) == 0 {
-		return json.Marshal(o.Mode)
-	}
-	return json.Marshal(_LXMTUAlign(o))
-}
-
-func (o *LXMTUAlign) UnmarshalJSON(bytes []byte) error {
-	var mode string
-	if err := json.Unmarshal(bytes, &mode); err == nil {
-		*o = LXMTUAlign{Mode: mode}
-		return validateLXMTUAlignMode(mode)
-	}
-	if err := json.UnmarshalDisallowUnknownFields(bytes, (*_LXMTUAlign)(o)); err != nil {
-		return err
-	}
-	return validateLXMTUAlignMode(o.Mode)
-}
-
-func (o LXMTUAlign) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
-	return builder.Define("LXMTUAlign", func() (*schema.Node, error) {
-		objectForm := schema.StrictObject()
-		err := builder.FlattenStruct(objectForm, reflect.TypeFor[LXMTUAlign]())
-		if err != nil {
-			return nil, err
-		}
-		return schema.AnyOf(schema.StringEnum(LXMTUAlignOff, LXMTUAlignFill, LXMTUAlignClamp), objectForm), nil
-	})
-}
-
-func validateLXMTUAlignMode(mode string) error {
-	switch mode {
-	case "", LXMTUAlignOff, LXMTUAlignFill, LXMTUAlignClamp:
-		return nil
-	}
-	return E.New(`lx.mtu_align.mode must be "off", "fill" or "clamp"`)
-}
 
 // LXRemovedAWGMasquerade is the guard on the removed lx.awg_masquerade (SPEC
 // 153, removed by SPEC 060, owner 2026-11-07): any value is a load error, so a
@@ -201,7 +256,7 @@ func (LXRemovedQUICSniffDecoy) DescribeSchema(builder schema.Builder) (*schema.N
 	return &schema.Node{Deprecated: true}, nil
 }
 
-// LXBuildOverflow is the resolved lx.wg.build_overflow.
+// LXBuildOverflow is the resolved lx.wg.idle.build_overflow.
 type LXBuildOverflow uint8
 
 const (
@@ -219,23 +274,53 @@ type LXResolved struct {
 	// TrustTunnel carries the raw global window: 0 means "unset", the outbound
 	// applies its own default.
 	TrustTunnel LXTrustTunnelResolved
-	// MTUAlign always carries a mode: "clamp" when the key is absent.
-	MTUAlign   LXMTUAlignResolved
-	SniffGuard LXSniffGuardResolved // lx: SPEC 060
+	// MTUAlign always carries a mode: "clamp" when the key is absent. It is
+	// lx.detour.mtu_align with lx.detour.except_outbounds (SPEC 165).
+	MTUAlign LXMTUAlignResolved
+	// Detour is the resolved lx.detour (SPEC 165).
+	Detour LXDetourResolved
+	// DetourNodes is the set of nodes the lx.detour.strip filters act on:
+	// with `detour` after the chain rewrite, not excepted. Filled by the box
+	// pre-pass; nil when every filter is off.
+	DetourNodes map[string]bool
+	// DetourRecordFragmentSet is the subset of DetourNodes whose TLS sets
+	// record_fragment explicitly, false included (SPEC 156): a split the
+	// filter drops leaves such a node's choice standing for the guard.
+	DetourRecordFragmentSet map[string]bool
+	// DetourLogged holds the node/filter pairs already logged by the strip
+	// filters of this box; set by the box pre-pass.
+	DetourLogged *sync.Map
+	SniffGuard   LXSniffGuardResolved // lx: SPEC 060
+	// ImpairProfiles is lx.impair_profiles as written (lx: SPEC 164).
+	ImpairProfiles map[string]ImpairProfile
 }
 
+// LXWGResolved keeps the field names of the flat layout for the idle values,
+// so the router and endpoints did not change with the move to lx.wg.idle.
 type LXWGResolved struct {
 	IdleSuspend          time.Duration
 	IdleSuspendReachable time.Duration
 	// IdleTeardown is the effective level-3 window: the explicit value, or
 	// IdleSuspendReachable when the key is absent. An explicit "0" stays 0.
 	IdleTeardown time.Duration
-	// IdleTeardownSet records that idle_teardown was present, which an
+	// IdleTeardownSet records that lx.wg.idle.teardown was present, which an
 	// explicit "0" makes indistinguishable from absent in IdleTeardown alone.
 	IdleTeardownSet bool
 	LazyBuild       bool
 	BuildMax        int
 	BuildOverflow   LXBuildOverflow
+	// ReadDatagramCount is 128 when lx.wg.buffers.read_datagram_count is absent.
+	ReadDatagramCount int
+	// SendFullSize is lx.wg.buffers.send_by_mtu set to false. It is the
+	// inverse of the key so that the zero value is the default behaviour.
+	SendFullSize    bool
+	ConnectedSocket bool
+}
+
+// lxWGDefaults is the WG part of an absent block: the idle keys off, the
+// buffer keys at the upstream behaviour.
+func lxWGDefaults() LXWGResolved {
+	return LXWGResolved{ReadDatagramCount: lxWGReadDatagramCountMax}
 }
 
 type LXMASQUEResolved struct {
@@ -252,10 +337,11 @@ type LXMTUAlignResolved struct {
 	Except []string
 }
 
-// WGOrZero returns the WG values, or all-off when r is nil.
+// WGOrZero returns the WG values, or the defaults when r is nil: the idle
+// keys off, the buffer keys at their non-zero defaults.
 func (r *LXResolved) WGOrZero() LXWGResolved {
 	if r == nil {
-		return LXWGResolved{}
+		return lxWGDefaults()
 	}
 	return r.WG
 }
@@ -302,12 +388,18 @@ func ResolveLX(options *Options) (*LXResolved, error) {
 		wg = *lx.WG
 	}
 
-	resolved, err := resolveLXValues(wg, lx.MASQUE, lx.TrustTunnel, lx.MTUAlign)
+	resolved, err := resolveLXValues(wg, lx.MASQUE, lx.TrustTunnel)
 	if err != nil {
 		return nil, err
 	}
+	// lx:begin SPEC 165
+	resolved.Detour = lx.Detour.Resolve()
+	resolved.MTUAlign = LXMTUAlignResolved{Mode: resolved.Detour.MTUAlign, Except: resolved.Detour.ExceptOutbounds}
+	lx.MovedMTUAlign = nil
+	// lx:end SPEC 165
 	lx.AWGMasquerade = nil
 	lx.QUICSniffDecoy = nil
+	wg = canonicalLXWG(wg)
 	// lx:begin SPEC 060
 	if lx.SniffGuard != nil {
 		if err := lx.SniffGuard.validate(); err != nil {
@@ -317,6 +409,7 @@ func ResolveLX(options *Options) (*LXResolved, error) {
 	resolved.SniffGuard = resolveLXSniffGuard(lx.SniffGuard)
 	lx.SniffGuard = lx.SniffGuard.canonical()
 	// lx:end SPEC 060
+	resolved.ImpairProfiles = lx.ImpairProfiles // lx: SPEC 164
 
 	if wg != (LXWGOptions{}) {
 		lx.WG = &wg
@@ -329,11 +422,8 @@ func ResolveLX(options *Options) (*LXResolved, error) {
 	if lx.TrustTunnel != nil && *lx.TrustTunnel == (LXTrustTunnelOptions{}) {
 		lx.TrustTunnel = nil
 	}
-	if lx.MTUAlign != nil && lx.MTUAlign.Mode == "" && len(lx.MTUAlign.Except) == 0 {
-		lx.MTUAlign = nil
-	}
-	if lx.WG == nil && lx.MASQUE == nil && lx.TrustTunnel == nil && lx.MTUAlign == nil &&
-		lx.SniffGuard == nil { // lx: SPEC 060
+	if lx.WG == nil && lx.MASQUE == nil && lx.TrustTunnel == nil && lx.Detour == nil &&
+		lx.SniffGuard == nil && len(lx.ImpairProfiles) == 0 { // lx: SPEC 060, SPEC 164
 		options.LX = nil
 	} else {
 		options.LX = &lx
@@ -341,69 +431,71 @@ func ResolveLX(options *Options) (*LXResolved, error) {
 	return resolved, nil
 }
 
-func resolveLXValues(wg LXWGOptions, masque *LXMASQUEOptions, trustTunnel *LXTrustTunnelOptions, mtuAlign *LXMTUAlign) (*LXResolved, error) {
+func resolveLXValues(wg LXWGOptions, masque *LXMASQUEOptions, trustTunnel *LXTrustTunnelOptions) (*LXResolved, error) {
 	var resolved LXResolved
 	resolved.MTUAlign.Mode = LXMTUAlignClamp
-	if mtuAlign != nil {
-		if err := validateLXMTUAlignMode(mtuAlign.Mode); err != nil {
-			return nil, err
-		}
-		if mtuAlign.Mode != "" {
-			resolved.MTUAlign.Mode = mtuAlign.Mode
-		}
-		for _, tag := range mtuAlign.Except {
-			if tag == "" {
-				return nil, E.New("lx.mtu_align.except: empty tag")
-			}
-		}
-		if len(mtuAlign.Except) > 0 {
-			resolved.MTUAlign.Except = append([]string(nil), mtuAlign.Except...)
-		}
+	resolved.Detour.MTUAlign = LXMTUAlignClamp
+	resolved.WG = lxWGDefaults()
+	var idle LXWGIdleOptions
+	if wg.Idle != nil {
+		idle = *wg.Idle
 	}
-	if wg.IdleSuspend < 0 {
-		return nil, E.New("lx.wg.idle_suspend must be >= 0")
+	if idle.Suspend < 0 {
+		return nil, E.New("lx.wg.idle.suspend must be >= 0")
 	}
-	if wg.IdleSuspendReachable < 0 {
-		return nil, E.New("lx.wg.idle_suspend_reachable must be >= 0")
+	if idle.SuspendReachable < 0 {
+		return nil, E.New("lx.wg.idle.suspend_reachable must be >= 0")
 	}
-	if wg.IdleTeardown != nil && *wg.IdleTeardown < 0 {
-		return nil, E.New("lx.wg.idle_teardown must be >= 0")
+	if idle.Teardown != nil && *idle.Teardown < 0 {
+		return nil, E.New("lx.wg.idle.teardown must be >= 0")
 	}
-	if wg.IdleSuspend == 0 {
-		if wg.IdleSuspendReachable > 0 {
-			return nil, E.New("lx.wg.idle_suspend_reachable requires lx.wg.idle_suspend")
+	if idle.Suspend == 0 {
+		if idle.SuspendReachable > 0 {
+			return nil, E.New("lx.wg.idle.suspend_reachable requires lx.wg.idle.suspend")
 		}
-		if wg.IdleTeardown != nil {
-			return nil, E.New("lx.wg.idle_teardown requires lx.wg.idle_suspend")
+		if idle.Teardown != nil {
+			return nil, E.New("lx.wg.idle.teardown requires lx.wg.idle.suspend")
 		}
-		if wg.LazyBuild {
-			return nil, E.New("lx.wg.lazy_build requires lx.wg.idle_suspend")
+		if idle.LazyBuild {
+			return nil, E.New("lx.wg.idle.lazy_build requires lx.wg.idle.suspend")
 		}
 	}
-	if wg.IdleSuspendReachable > 0 && wg.IdleSuspendReachable < wg.IdleSuspend {
-		return nil, E.New("lx.wg.idle_suspend_reachable must be >= lx.wg.idle_suspend")
+	if idle.SuspendReachable > 0 && idle.SuspendReachable < idle.Suspend {
+		return nil, E.New("lx.wg.idle.suspend_reachable must be >= lx.wg.idle.suspend")
 	}
-	if wg.BuildMax < 0 {
-		return nil, E.New("lx.wg.build_max must be >= 0")
+	if idle.BuildMax < 0 {
+		return nil, E.New("lx.wg.idle.build_max must be >= 0")
 	}
-	switch wg.BuildOverflow {
+	switch idle.BuildOverflow {
 	case "", "wait":
 		resolved.WG.BuildOverflow = LXBuildOverflowWait
 	case "build":
 		resolved.WG.BuildOverflow = LXBuildOverflowBuild
 	default:
-		return nil, E.New(`lx.wg.build_overflow must be "wait" or "build"`)
+		return nil, E.New(`lx.wg.idle.build_overflow must be "wait" or "build"`)
 	}
-	resolved.WG.IdleSuspend = time.Duration(wg.IdleSuspend)
-	resolved.WG.IdleSuspendReachable = time.Duration(wg.IdleSuspendReachable)
-	if wg.IdleTeardown != nil {
-		resolved.WG.IdleTeardown = time.Duration(*wg.IdleTeardown)
+	resolved.WG.IdleSuspend = time.Duration(idle.Suspend)
+	resolved.WG.IdleSuspendReachable = time.Duration(idle.SuspendReachable)
+	if idle.Teardown != nil {
+		resolved.WG.IdleTeardown = time.Duration(*idle.Teardown)
 		resolved.WG.IdleTeardownSet = true
 	} else {
-		resolved.WG.IdleTeardown = time.Duration(wg.IdleSuspendReachable)
+		resolved.WG.IdleTeardown = time.Duration(idle.SuspendReachable)
 	}
-	resolved.WG.LazyBuild = wg.LazyBuild
-	resolved.WG.BuildMax = wg.BuildMax
+	resolved.WG.LazyBuild = idle.LazyBuild
+	resolved.WG.BuildMax = idle.BuildMax
+	if wg.Buffers != nil {
+		if count := wg.Buffers.ReadDatagramCount; count != nil {
+			if *count < 1 || *count > lxWGReadDatagramCountMax {
+				return nil, E.New("lx.wg.buffers.read_datagram_count must be between 1 and 128")
+			}
+			resolved.WG.ReadDatagramCount = *count
+		}
+		if wg.Buffers.SendByMTU != nil {
+			resolved.WG.SendFullSize = !*wg.Buffers.SendByMTU
+		}
+	}
+	resolved.WG.ConnectedSocket = wg.ConnectedSocket
 	if masque != nil {
 		if masque.IdleTimeout < 0 {
 			return nil, E.New("lx.masque.idle_timeout must be >= 0")
@@ -417,4 +509,28 @@ func resolveLXValues(wg LXWGOptions, masque *LXMASQUEOptions, trustTunnel *LXTru
 		resolved.TrustTunnel.IdleTimeout = time.Duration(trustTunnel.IdleTimeout)
 	}
 	return &resolved, nil
+}
+
+// canonicalLXWG returns wg with fresh sub-block pointers, defaults written out
+// dropped and empty sub-blocks removed. It never writes through the caller's
+// pointers. The moved-key guards are dropped like the removed root keys.
+func canonicalLXWG(wg LXWGOptions) LXWGOptions {
+	canonical := LXWGOptions{ConnectedSocket: wg.ConnectedSocket}
+	if wg.Idle != nil && *wg.Idle != (LXWGIdleOptions{}) {
+		idle := *wg.Idle
+		canonical.Idle = &idle
+	}
+	if wg.Buffers != nil {
+		buffers := *wg.Buffers
+		if buffers.ReadDatagramCount != nil && *buffers.ReadDatagramCount == lxWGReadDatagramCountMax {
+			buffers.ReadDatagramCount = nil
+		}
+		if buffers.SendByMTU != nil && *buffers.SendByMTU {
+			buffers.SendByMTU = nil
+		}
+		if buffers != (LXWGBuffersOptions{}) {
+			canonical.Buffers = &buffers
+		}
+	}
+	return canonical
 }

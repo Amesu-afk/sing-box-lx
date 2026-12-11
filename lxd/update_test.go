@@ -209,6 +209,8 @@ func (h *fakeUpdateHost) env(target string) updateEnv {
 		},
 		freeBytes: func(string) (uint64, error) { return 1 << 30, nil },
 		sleep:     func(time.Duration) {},
+		// The low-space hand-over is driven by update_lowspace_test.go.
+		replaceProcess: func(string, []string) error { return E.New("no exec on the fake host") },
 	}
 }
 
@@ -473,9 +475,9 @@ func TestUpdatePrereleaseAndGuards(t *testing.T) {
 
 	host, target = newFakeUpdateHost(t, []byte("x"), "1.14.3-lx.16")
 	env := host.env(target)
-	env.goos = "darwin"
+	env.goos = "windows"
 	if code, err := runUpdate(env, UpdateOptions{}); err == nil || code != UpdateExitFailed {
-		t.Fatal("non-linux must refuse")
+		t.Fatal("windows must refuse")
 	}
 	env = host.env(target)
 	env.euid = 501
@@ -531,13 +533,14 @@ func TestUpdateKeepsUPXFlavour(t *testing.T) {
 
 // TestUpdateRoomForTheNewBinary: the running binary passes the early check,
 // but the new one is larger (a packed core replaced by the plain one) — its
-// tar header stops the update before the write, the old binary stays.
+// tar header stops the update before the write, and with no room in the temp
+// directory either the low-space flow refuses too: the old binary stays.
 func TestUpdateRoomForTheNewBinary(t *testing.T) {
 	host, target := newFakeUpdateHost(t, bytes.Repeat([]byte("x"), 64<<10), "1.14.3-lx.16")
 	env := host.env(target)
 	env.freeBytes = func(string) (uint64, error) { return 16 << 10, nil }
 	code, err := runUpdate(env, UpdateOptions{})
-	if err == nil || code != UpdateExitFailed || !strings.Contains(err.Error(), "need 70 KiB free") {
+	if err == nil || code != UpdateExitFailed || !strings.Contains(err.Error(), "low-space mode needs 70 KiB free") {
 		t.Fatalf("code %d err %v\n%s", code, err, host.out.String())
 	}
 	if readTarget(t, target) != "old core" {
@@ -555,8 +558,11 @@ func TestServiceCommands(t *testing.T) {
 	if restart, _, ok := serviceCommands("systemd", "x"); !ok || strings.Join(restart, " ") != "systemctl restart x" {
 		t.Fatalf("systemd: %v", restart)
 	}
-	if _, _, ok := serviceCommands("launchd", "x"); ok {
-		t.Fatal("launchd is not driven here")
+	if restart, running, ok := serviceCommands("launchd", "system/x"); !ok || strings.Join(restart, " ") != "launchctl kickstart -k system/x" || strings.Join(running, " ") != "launchctl print system/x" {
+		t.Fatalf("launchd: %v %v %v", restart, running, ok)
+	}
+	if _, _, ok := serviceCommands("scm", "x"); ok {
+		t.Fatal("the SCM is not driven here")
 	}
 }
 

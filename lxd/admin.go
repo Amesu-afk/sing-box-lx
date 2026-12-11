@@ -42,11 +42,11 @@ func (c *controller) adminHandler(secret string) http.Handler {
 	// registered on the pinned mux, NOT the operator loopback path. Registered
 	// only when a resource store is wired.
 	if c.resources != nil {
-		mux.HandleFunc("GET /admin/resources", c.handleResourceList)
-		mux.HandleFunc("PUT /admin/resources/{name}", c.handleResourcePut)
-		mux.HandleFunc("GET /admin/resources/{name}", c.handleResourceStat)
-		mux.HandleFunc("GET /admin/resources/{name}/content", c.handleResourceContent)
-		mux.HandleFunc("DELETE /admin/resources/{name}", c.handleResourceDelete)
+		mux.HandleFunc("GET /admin/resources", c.resourcesGated(c.handleResourceList))
+		mux.HandleFunc("PUT /admin/resources/{name}", c.resourcesGated(c.handleResourcePut))
+		mux.HandleFunc("GET /admin/resources/{name}", c.resourcesGated(c.handleResourceStat))
+		mux.HandleFunc("GET /admin/resources/{name}/content", c.resourcesGated(c.handleResourceContent))
+		mux.HandleFunc("DELETE /admin/resources/{name}", c.resourcesGated(c.handleResourceDelete))
 	}
 	// Observability plane (SPEC 065): the daemon's own diagnostics — memory,
 	// core traffic, its log, and pprof. Client-facing like the resource plane,
@@ -73,6 +73,14 @@ func (c *controller) adminHandler(secret string) http.Handler {
 		mux.HandleFunc("GET /admin/host", c.handleHost)
 		mux.HandleFunc("GET /admin/host/interfaces", c.handleHostInterfaces)
 	}
+	// Tailscale state directories (SPEC 176): the launcher removes the state of
+	// a deleted node, which the daemon's user owns, and keeps the directories
+	// of disabled nodes from collection. Same plane and gate as the resource
+	// plane: the routes reach only <state_dir>/tailscale.
+	mux.HandleFunc("GET /admin/tailscale-state", c.handleTailscaleStateList)
+	mux.HandleFunc("DELETE /admin/tailscale-state/{name}", c.handleTailscaleStateDelete)
+	mux.HandleFunc("DELETE /admin/tailscale-state", c.handleTailscaleStateDeleteByTag)
+	mux.HandleFunc("POST /admin/tailscale-state/touch", c.handleTailscaleStateTouch)
 	// Named commands (SPEC 128): the operator's list from daemon.json, run by
 	// name. Same plane and the same gate as /admin/apply — one barrier for
 	// every route, by owner decision; apply under root does no less.
@@ -230,6 +238,11 @@ func (c *controller) handleApply(writer http.ResponseWriter, request *http.Reque
 		writeJSON(writer, http.StatusUnprocessableEntity, map[string]any{
 			"applied": false, "rolled_back": false, "error": result.Err.Error(),
 		})
+	case applyUnavailable:
+		// The config is right, the host is not ready (SPEC 183 §3.3).
+		writeJSON(writer, http.StatusServiceUnavailable, map[string]any{
+			"applied": false, "rolled_back": false, "error": result.Err.Error(),
+		})
 	case applyError:
 		// Infrastructure failure, not a config verdict: 500, not 422.
 		writeJSON(writer, http.StatusInternalServerError, map[string]any{
@@ -242,6 +255,15 @@ func (c *controller) handleApply(writer http.ResponseWriter, request *http.Reque
 	}
 }
 
+// outcomeStatus is the status of a start or rollback that did not apply:
+// 503 for a folder that is not trusted (SPEC 183 §3.3), 500 otherwise.
+func outcomeStatus(outcome applyOutcome) int {
+	if outcome == applyUnavailable {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
+}
+
 func (c *controller) handleStart(writer http.ResponseWriter, request *http.Request) {
 	result, found := c.Start(withHookOrigin(request.Context(), hookReasonStart, clientNameOf(request, c.clients)))
 	if !found {
@@ -249,7 +271,7 @@ func (c *controller) handleStart(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 	if result.Outcome != applyApplied {
-		writeJSON(writer, http.StatusInternalServerError, map[string]any{"started": false, "error": result.Err.Error()})
+		writeJSON(writer, outcomeStatus(result.Outcome), map[string]any{"started": false, "error": result.Err.Error()})
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"started": true})
@@ -353,7 +375,7 @@ func (c *controller) handleRollback(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	if result.Outcome != applyApplied {
-		writeJSON(writer, http.StatusInternalServerError, map[string]any{"applied": false, "error": result.Err.Error()})
+		writeJSON(writer, outcomeStatus(result.Outcome), map[string]any{"applied": false, "error": result.Err.Error()})
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"applied": true})
@@ -374,9 +396,9 @@ func (c *controller) handleConfig(writer http.ResponseWriter, request *http.Requ
 // handleInfo serves the daemon's identity card: version, home directory,
 // listen address, TLS mode, server fingerprint, uptime, and the running
 // binary with its sha256. Clients (the launcher) use it instead of
-// hard-coding the daemon's paths on their side — e.g. the state_dir is where
-// a client should point config paths the core WRITES (cache_file), because it
-// is the one directory the daemon owns — and compare executable_sha256, not
+// hard-coding the daemon's paths on their side — e.g. core_dir is the core's
+// working directory, where a relative path of the config (cache_file) lands
+// (SPEC 180 §3) — and compare executable_sha256, not
 // the path, with their own core (SPEC 100). The platform card (SPEC 127):
 // goos/goarch and platform (the release asset for this machine), init_system
 // (what runs the host) and service (this process runs under it). packed: the
@@ -393,6 +415,10 @@ func (c *controller) handleInfo(writer http.ResponseWriter, request *http.Reques
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"version":           C.Version,
 		"state_dir":         c.infoStateDir,
+		"core_dir":          c.infoCoreDir,
+		"resources_dir":     c.infoResourcesDir,
+		"tailscale_dir":     c.infoTailscaleDir,
+		"taildrop_dir":      c.infoTaildropDir,
 		"listen":            c.advertiseAddr,
 		"tls":               c.infoTLS,
 		"fingerprint":       c.serverFingerprint,
@@ -406,6 +432,7 @@ func (c *controller) handleInfo(writer http.ResponseWriter, request *http.Reques
 		"platform":          c.platform.platform,
 		"init_system":       c.platform.initSystem,
 		"service":           c.platform.service,
+		"path_problems":     c.paths.list(),
 		"packed":            c.executable.isPacked(),
 	})
 }
@@ -436,7 +463,12 @@ func (c *controller) handleResourceList(writer http.ResponseWriter, request *htt
 
 func (c *controller) handleResourcePut(writer http.ResponseWriter, request *http.Request) {
 	name := request.PathValue("name")
-	// Reference guard (B2) and the write itself are serialized under applyAccess
+	content, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, resourceBodyLimit))
+	if err != nil {
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	// Reference check and the write itself are serialized under applyAccess
 	// with apply: an apply that adds a reference cannot slip between the check
 	// and the overwrite.
 	c.applyAccess.Lock()
@@ -451,14 +483,36 @@ func (c *controller) handleResourcePut(writer http.ResponseWriter, request *http
 		return
 	}
 	if referenced {
-		writeJSON(writer, http.StatusConflict, map[string]any{
-			"error": "resource is referenced by the active or last-good config; apply a config without that reference first",
-		})
-		return
-	}
-	content, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, resourceBodyLimit))
-	if err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		// SPEC 159: a referenced rule-set may be replaced in place, but only by
+		// bytes the core can load, and the previous bytes are kept until a
+		// core has proven the new ones (replaceReferenced).
+		checkable, checkErr := checkRuleSetContent(name, content)
+		if !checkable {
+			writeJSON(writer, http.StatusConflict, map[string]any{
+				"error": "resource is referenced by the active or last-good config; apply a config without that reference first",
+			})
+			return
+		}
+		if checkErr != nil {
+			writeJSON(writer, http.StatusUnprocessableEntity, map[string]any{"error": checkErr.Error()})
+			return
+		}
+		meta, outcome, rejected, replaceErr := c.replaceReferenced(name, content)
+		switch {
+		case replaceErr != nil && isBadResourceName(replaceErr):
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"error": replaceErr.Error()})
+		case replaceErr != nil:
+			writeJSON(writer, http.StatusInternalServerError, map[string]any{"error": replaceErr.Error()})
+		case rejected != nil:
+			writeJSON(writer, http.StatusUnprocessableEntity, map[string]any{"error": rejected.Error()})
+		default:
+			meta = c.withPath(meta)
+			response := map[string]any{"name": meta.Name, "sha256": meta.SHA256, "size": meta.Size, "path": meta.Path}
+			if outcome != "" {
+				response["replace"] = outcome
+			}
+			writeJSON(writer, http.StatusOK, response)
+		}
 		return
 	}
 	sha, size, err := c.resources.Put(name, content)
@@ -678,7 +732,7 @@ func (c *controller) handleStatus(writer http.ResponseWriter, request *http.Requ
 	if lastGood, loaded, _ := c.store.LoadLastGood(); loaded {
 		lastGoodSHA = contentSHA(lastGood)
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"status":            status,
 		"active_sha256":     c.activeSHA,
 		"last_good_sha256":  lastGoodSHA,
@@ -686,5 +740,11 @@ func (c *controller) handleStatus(writer http.ResponseWriter, request *http.Requ
 		"interrupted_apply": c.interruptedApply,
 		// lx: lifecycle hooks (SPEC 135) — the last outcome per event.
 		"hooks": c.hooks.statusView(),
-	})
+	}
+	// The previous process exited on the core close deadline; present until
+	// a successful apply, start or rollback (SPEC 182).
+	if view := c.coreCloseTimeoutView(); view != nil {
+		response["core_close_timeout"] = view
+	}
+	writeJSON(writer, http.StatusOK, response)
 }

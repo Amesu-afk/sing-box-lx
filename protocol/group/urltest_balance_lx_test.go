@@ -68,7 +68,7 @@ func TestWarnLegacyTolerance(t *testing.T) {
 	rr := func(bo *option.URLTestBalancerOptions, tolerance uint16) (b *balancer, opts option.URLTestOutboundOptions) {
 		t.Helper()
 		opts = option.URLTestOutboundOptions{Mode: C.URLTestModeRoundRobin, Balancer: bo}
-		opts.Tolerance = tolerance
+		opts.Tolerance = &option.URLTestTolerance{Value: tolerance}
 		var err error
 		b, err = newBalancer(opts)
 		if err != nil {
@@ -90,7 +90,7 @@ func TestWarnLegacyTolerance(t *testing.T) {
 	}
 	// least_test (nil balancer): tolerance is honoured there, never warn.
 	leastOpts := option.URLTestOutboundOptions{Mode: C.URLTestModeLeastTest}
-	leastOpts.Tolerance = 50
+	leastOpts.Tolerance = &option.URLTestTolerance{Value: 50}
 	if warnLegacyTolerance(nil, leastOpts) {
 		t.Fatal("least_test honours tolerance, must not warn")
 	}
@@ -535,15 +535,17 @@ func TestURLTestModeReporting(t *testing.T) {
 		option string
 		want   string
 	}{
-		{"", C.URLTestModeLeastTest},
-		{C.URLTestModeLeastTest, C.URLTestModeLeastTest},
-		{C.URLTestModeRoundRobin, C.URLTestModeRoundRobin},
+		{"", C.URLTestModeFastest},
+		{C.URLTestModeFastest, C.URLTestModeFastest},
+		{C.URLTestModeLeastTest, C.URLTestModeFastest},
+		{C.URLTestModeBalancer, C.URLTestModeBalancer},
+		{C.URLTestModeRoundRobin, C.URLTestModeBalancer},
 	} {
 		b, err := newBalancer(option.URLTestOutboundOptions{Mode: tc.option})
 		if err != nil {
 			t.Fatalf("mode %q: %v", tc.option, err)
 		}
-		s := &URLTest{balancer: b}
+		s := &URLTest{lxURLTest: lxURLTest{balancer: b}}
 		if got := s.Mode(); got != tc.want {
 			t.Fatalf("mode %q: Mode() = %q, want %q", tc.option, got, tc.want)
 		}
@@ -556,7 +558,7 @@ func TestPoolReferences(t *testing.T) {
 	if references := leastTest.poolReferences(); references != nil {
 		t.Fatalf("least_test must add no pool references, got %v", references)
 	}
-	roundRobin := &URLTest{balancer: &balancer{}}
+	roundRobin := &URLTest{lxURLTest: lxURLTest{balancer: &balancer{}}}
 	roundRobin.balancer.setSlots([]string{"a", "", "b"})
 	references := roundRobin.poolReferences()
 	if len(references) != 2 || references[0] != "a" || references[1] != "b" {

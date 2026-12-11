@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/memory"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/observable"
@@ -553,7 +554,7 @@ func (s *StartedService) SubscribeGroups(empty *emptypb.Empty, server grpc.Serve
 		s.serviceAccess.RLock()
 		var groups *Groups
 		if s.serviceStatus.Status == ServiceStatus_STARTED {
-			groups = s.readGroups()
+			groups = s.readGroupListLx() // lx: SPEC 168 §6.1 — the lean list
 		} else {
 			groups = &Groups{}
 		}
@@ -632,6 +633,17 @@ func (s *StartedService) readGroups() *Groups {
 		if provider, isModal := iGroup.(interface{ Mode() string }); isModal {
 			g.Mode = provider.Mode()
 		}
+		// SPEC 168 — the node for UDP of a fastest group, when it is not the selected one.
+		if provider, hasUDP := iGroup.(interface{ SelectedUDPLx() string }); hasUDP {
+			g.SelectedUdp = provider.SelectedUDPLx()
+		}
+		// SPEC 168 — the tolerance, the hold, the interval, the state of the runs and
+		// the penalties of the members of a urltest group.
+		var penalties map[string]int32
+		if provider, isURLTest := iGroup.(urlTestStatusLx); isURLTest {
+			fillURLTestStatusLx(&g, provider)
+			penalties = provider.PenaltiesLx()
+		}
 		// lx:end lx_command
 		if boxService.cacheFile != nil {
 			if isExpand, loaded := boxService.cacheFile.LoadGroupExpand(g.Tag); loaded {
@@ -652,6 +664,7 @@ func (s *StartedService) readGroups() *Groups {
 				item.UrlTestTime = history.Time.Unix()
 				item.UrlTestDelay = int32(history.Delay)
 			}
+			item.Penalties = penalties[itemTag] // lx: SPEC 168
 			g.Items = append(g.Items, &item)
 		}
 		// lx:begin lx_command
@@ -907,6 +920,7 @@ type connectionSnapshot struct {
 	uplink     int64
 	downlink   int64
 	hadTraffic bool
+	actualLx   *trafficcontrol.TrackerMetadata // lx: SPEC 138 — last view sent, see refreshActualLx
 }
 
 func (s *StartedService) buildInitialConnectionState(manager *trafficcontrol.Manager, snapshots map[uuid.UUID]connectionSnapshot) []*ConnectionEvent {
@@ -921,6 +935,7 @@ func (s *StartedService) buildInitialConnectionState(manager *trafficcontrol.Man
 		snapshots[metadata.ID] = connectionSnapshot{
 			uplink:   metadata.Upload.Load(),
 			downlink: metadata.Download.Load(),
+			actualLx: sentActualLx(metadata), // lx: SPEC 138
 		}
 	}
 
@@ -946,6 +961,7 @@ func (s *StartedService) applyConnectionEvent(event trafficcontrol.ConnectionEve
 		snapshots[event.ID] = connectionSnapshot{
 			uplink:   event.Metadata.Upload.Load(),
 			downlink: event.Metadata.Download.Load(),
+			actualLx: sentActualLx(event.Metadata), // lx: SPEC 138
 		}
 		return &ConnectionEvent{
 			Type:       ConnectionEventType_CONNECTION_EVENT_NEW,
@@ -991,6 +1007,7 @@ func (s *StartedService) buildTrafficUpdates(manager *trafficcontrol.Manager, sn
 			snapshots[metadata.ID] = connectionSnapshot{
 				uplink:   currentUpload,
 				downlink: currentDownload,
+				actualLx: sentActualLx(metadata), // lx: SPEC 138
 			}
 			events = append(events, &ConnectionEvent{
 				Type:       ConnectionEventType_CONNECTION_EVENT_NEW,
@@ -999,6 +1016,13 @@ func (s *StartedService) buildTrafficUpdates(manager *trafficcontrol.Manager, sn
 			})
 			continue
 		}
+		// lx:begin SPEC 138 — the node a per-connection group picked became known
+		if refreshed := refreshActualLx(metadata, &snapshot); refreshed != nil {
+			snapshots[metadata.ID] = snapshot
+			events = append(events, refreshed)
+			continue
+		}
+		// lx:end SPEC 138
 		uplinkDelta := currentUpload - snapshot.uplink
 		downlinkDelta := currentDownload - snapshot.downlink
 		if uplinkDelta < 0 || downlinkDelta < 0 {
@@ -1534,6 +1558,13 @@ func (s *StartedService) StartNetworkQualityTest(
 	}
 
 	resolvedDialer := dialer.NewResolveDialer(boxService.ctx, outbound, true, "", adapter.DNSQueryOptions{}, 0)
+	// lx:begin SPEC 139 §3.6 — an empty tag goes through the router
+	resolvedDialer, release, done, err := s.networkQualityDialerLx(boxService, request, server, resolvedDialer)
+	if done {
+		return err
+	}
+	defer release()
+	// lx:end SPEC 139
 	httpClient := networkquality.NewHTTPClient(resolvedDialer)
 	defer httpClient.CloseIdleConnections()
 
@@ -1573,6 +1604,12 @@ func (s *StartedService) StartSTUNTest(
 	s.serviceAccess.RLock()
 	boxService := s.instance
 	s.serviceAccess.RUnlock()
+
+	// lx:begin SPEC 139 §3.5 — an empty tag goes through the router
+	if handled, lxErr := s.startSTUNTestLx(boxService, request, server); handled {
+		return lxErr
+	}
+	// lx:end SPEC 139
 
 	outbound, err := resolveOutbound(boxService, request.OutboundTag)
 	if err != nil {
@@ -2154,4 +2191,36 @@ func (s *StartedService) Instance() *Instance {
 	s.serviceAccess.RLock()
 	defer s.serviceAccess.RUnlock()
 	return s.instance
+}
+
+func (s *StartedService) WaitStartedInstance(ctx context.Context) (*Instance, error) {
+	subscription, done, err := s.serviceStatusObserver.Subscribe()
+	if err != nil {
+		return nil, err
+	}
+	defer s.serviceStatusObserver.UnSubscribe(subscription)
+	for {
+		s.serviceAccess.RLock()
+		currentStatus := s.serviceStatus
+		instance := s.instance
+		s.serviceAccess.RUnlock()
+		switch currentStatus.Status {
+		case ServiceStatus_STARTED:
+			return instance, nil
+		case ServiceStatus_STARTING, ServiceStatus_STOPPING:
+		case ServiceStatus_FATAL:
+			return nil, E.New(currentStatus.ErrorMessage)
+		default:
+			return nil, os.ErrInvalid
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.ctx.Done():
+			return nil, s.ctx.Err()
+		case <-subscription:
+		case <-done:
+			return nil, os.ErrClosed
+		}
+	}
 }

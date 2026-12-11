@@ -24,7 +24,10 @@ func RegisterCertificateProvider(registry *certificate.Registry) {
 	certificate.Register[option.TailscaleCertificateProviderOptions](registry, C.TypeTailscale, NewCertificateProvider)
 }
 
-var _ adapter.CertificateProviderService = (*CertificateProvider)(nil)
+var (
+	_ adapter.CertificateProviderService = (*CertificateProvider)(nil)
+	_ adapter.Referrer                   = (*CertificateProvider)(nil)
+)
 
 type CertificateProvider struct {
 	certificate.Adapter
@@ -63,13 +66,26 @@ func NewCertificateProvider(ctx context.Context, _ log.ContextLogger, tag string
 	}, nil
 }
 
+func (p *CertificateProvider) References() ([]string, []string) {
+	return []string{p.endpointTag}, nil
+}
+
 func (p *CertificateProvider) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	// lx:begin SPEC 175
+	if p.endpoint.startFailure.Load() != nil {
+		return nil
+	}
+	// lx:end SPEC 175
 	localClient, err := p.endpoint.Server().LocalClient()
 	if err != nil {
-		return E.Cause(err, "initialize tailscale local client for endpoint ", p.endpointTag)
+		// lx:begin SPEC 175
+		// The tsnet server is the endpoint's: its failure fails the endpoint, not the box.
+		p.endpoint.failStartLx(adapter.StartStateStart, E.Cause(err, "initialize tailscale local client for endpoint ", p.endpointTag))
+		return nil
+		// lx:end SPEC 175
 	}
 	originalDial := localClient.Dial
 	localClient.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {

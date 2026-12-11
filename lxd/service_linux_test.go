@@ -82,14 +82,15 @@ func TestProcdRecipeContents(t *testing.T) {
 	})
 
 	for _, want := range []string{
-		docsURL + "#83-openwrt--procd-routers", // ссылка на нужный раздел
-		"NOTHING was installed",                // принцип виден оператору
-		"USE_PROCD=1",                          // рецепт именно procd
-		"procd_set_param respawn",              // служба переживает падение
-		"/etc/init.d/sing-box-lxd enable",      // команды включения
-		"$(openssl rand -hex 32)",              // секрет генерится на месте — openssl, busybox без xxd
-		"client add --name my-launcher",        // шаг сопряжения
-		"/etc/sysupgrade.conf",                 // прошивка не съест установку
+		docsURL + "#83-openwrt--procd-routers",            // ссылка на нужный раздел
+		"NOTHING was installed",                           // принцип виден оператору
+		"USE_PROCD=1",                                     // рецепт именно procd
+		"procd_set_param respawn 600 5 10",                // 10 быстрых выходов за 10 минут останавливают службу (SPEC 183 §4.11)
+		`procd_set_param limits nofile="1000000 1000000"`, // потолок дескрипторов (lex 2026-12-01)
+		"/etc/init.d/sing-box-lxd enable",                 // команды включения
+		"$(openssl rand -hex 32)",                         // секрет генерится на месте — openssl, busybox без xxd
+		"client add --name my-launcher",                   // шаг сопряжения
+		"/etc/sysupgrade.conf",                            // прошивка не съест установку
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("procd recipe must mention %q; got:\n%s", want, out)
@@ -132,6 +133,8 @@ func TestSystemdRecipeContents(t *testing.T) {
 		docsURL + "#82-systemd-a-regular-serverdesktop",
 		"/etc/systemd/system/sing-box-lxd.service",
 		"Restart=always",
+		"StartLimitIntervalSec=600\nStartLimitBurst=10\n\n[Service]", // предел в [Unit] (SPEC 183 §4.11)
+		"LimitNOFILE=1000000", // потолок дескрипторов (lex 2026-12-01)
 		"systemctl enable --now sing-box-lxd",
 		"$(head -c 32 /dev/urandom | xxd -p -c 64)", // xxd-форма уместна на systemd-хостах
 	} {

@@ -218,6 +218,11 @@ func (c *CommandClient) GetRules() (RuleIterator, error) {
 				Payload: rule.Payload,
 				Action:  rule.Action,
 				IsDNS:   rule.IsDNS,
+				Index:   rule.Index,
+				// gomobile has no unsigned types; a count past 2^63 is not reachable.
+				MatchCount: int64(rule.MatchCount),
+				Upload:     rule.Upload,
+				Download:   rule.Download,
 			})
 		}
 		return newIterator(rules), nil
@@ -237,6 +242,20 @@ func (c *CommandClient) GetGroups() (OutboundGroupIterator, error) {
 			return nil, E.Cause(err, "get groups")
 		}
 		return outboundGroupIteratorFromGRPC(groups), nil
+	})
+}
+
+// GetGroup returns one group with the full status (SPEC 168 §6.1): every member with
+// its penalties, the state of the runs and the settings. GetGroups and the CommandGroup
+// subscription carry the lean list. Reuses the gRPC→libbox conversion of GetGroups and
+// returns the group object, not a string (see RunningConfig).
+func (c *CommandClient) GetGroup(tag string) (*OutboundGroup, error) {
+	return callWithResult(c, func(ctx context.Context, client daemon.StartedServiceClient) (*OutboundGroup, error) {
+		g, err := client.GetGroup(ctx, &daemon.GetGroupRequest{Tag: tag})
+		if err != nil {
+			return nil, E.Cause(err, "get group")
+		}
+		return outboundGroupIteratorFromGRPC(&daemon.Groups{Group: []*daemon.Group{g}}).Next(), nil
 	})
 }
 
@@ -316,12 +335,101 @@ func (h *HTTPHeaders) Add(key string, value string) {
 // A failed exchange (unknown tag, dial error, timeout) arrives as a Go error instead,
 // and never as a GetURLResult.
 type GetURLResult struct {
-	status      int32
-	content     string
-	truncated   bool
-	contentType string
-	remoteAddr  string
-	elapsedMs   int32
+	status           int32
+	content          string
+	truncated        bool
+	contentType      string
+	remoteAddr       string
+	elapsedMs        int32
+	headers          []*HTTPHeader
+	headersTruncated bool
+	redirects        []*GetURLRedirect
+}
+
+// HTTPHeader is one response header (SPEC 058 §2.4). Names come in Go's canonical
+// form ("Cf-Ray"); compare them case-insensitively.
+type HTTPHeader struct {
+	key   string
+	value string
+}
+
+func (h *HTTPHeader) Key() string   { return h.key }
+func (h *HTTPHeader) Value() string { return h.value }
+
+// HTTPHeaderIterator walks response headers: names sorted, repeated values of one
+// name (Set-Cookie) as separate entries in arrival order. The arrival order of
+// different names is not preserved.
+type HTTPHeaderIterator interface {
+	Len() int32
+	HasNext() bool
+	Next() *HTTPHeader
+}
+
+// GetURLRedirect is one redirect followed on the way to the final response.
+type GetURLRedirect struct {
+	link       string
+	status     int32
+	location   string
+	remoteAddr string
+	headers    []*HTTPHeader
+}
+
+// Link returns the URL requested at this hop.
+func (r *GetURLRedirect) Link() string { return r.link }
+
+// Status returns the 3xx status of this hop.
+func (r *GetURLRedirect) Status() int32 { return r.status }
+
+// Location returns where this hop sent the request next.
+func (r *GetURLRedirect) Location() string { return r.location }
+
+// RemoteAddr returns the address of this hop's connection, as GetURLResult.RemoteAddr.
+func (r *GetURLRedirect) RemoteAddr() string { return r.remoteAddr }
+
+// Headers returns this hop's response headers. Hop headers are dropped first
+// when the shared 16 KiB budget runs out; status and Location always stay.
+func (r *GetURLRedirect) Headers() HTTPHeaderIterator { return newIterator(r.headers) }
+
+type GetURLRedirectIterator interface {
+	Len() int32
+	HasNext() bool
+	Next() *GetURLRedirect
+}
+
+func getURLResultFromGRPC(response *daemon.GetURLViaOutboundResponse) *GetURLResult {
+	var redirects []*GetURLRedirect
+	for _, hop := range response.Redirects {
+		redirects = append(redirects, &GetURLRedirect{
+			link:       hop.GetLink(),
+			status:     int32(hop.GetHttpStatus()),
+			location:   hop.GetLocation(),
+			remoteAddr: hop.GetRemoteAddr(),
+			headers:    httpHeadersFromGRPC(hop.GetResponseHeaders()),
+		})
+	}
+	return &GetURLResult{
+		status:      int32(response.HttpStatus),
+		content:     string(response.Body),
+		truncated:   response.Truncated,
+		contentType: response.ContentType,
+		remoteAddr:  response.RemoteAddr,
+		elapsedMs:   int32(response.ElapsedMs),
+
+		headers:          httpHeadersFromGRPC(response.ResponseHeaders),
+		headersTruncated: response.HeadersTruncated,
+		redirects:        redirects,
+	}
+}
+
+func httpHeadersFromGRPC(pairs []*daemon.HttpHeaderPair) []*HTTPHeader {
+	if len(pairs) == 0 {
+		return nil
+	}
+	headers := make([]*HTTPHeader, 0, len(pairs))
+	for _, pair := range pairs {
+		headers = append(headers, &HTTPHeader{key: pair.GetKey(), value: pair.GetValue()})
+	}
+	return headers
 }
 
 // Status returns the HTTP status code of the final response (after redirects).
@@ -356,6 +464,22 @@ func (r *GetURLResult) RemoteAddr() string {
 // not a latency measurement and is deliberately absent from the node's urltest history.
 func (r *GetURLResult) ElapsedMs() int32 {
 	return r.elapsedMs
+}
+
+// Headers returns the headers of the final response (SPEC 058 §2.4).
+func (r *GetURLResult) Headers() HTTPHeaderIterator {
+	return newIterator(r.headers)
+}
+
+// HeadersTruncated reports that whole headers were dropped by the 16 KiB budget,
+// shared by the final response and the redirect hops.
+func (r *GetURLResult) HeadersTruncated() bool {
+	return r.headersTruncated
+}
+
+// Redirects returns the redirects followed before the final response, in order.
+func (r *GetURLResult) Redirects() GetURLRedirectIterator {
+	return newIterator(r.redirects)
 }
 
 // GetURLViaOutbound performs a diagnostic HTTP GET through a single node — an outbound OR
@@ -396,14 +520,7 @@ func (c *CommandClient) GetURLViaOutbound(outboundTag string, link string, timeo
 		if response.Error != "" {
 			return nil, E.New(response.Error)
 		}
-		return &GetURLResult{
-			status:      int32(response.HttpStatus),
-			content:     string(response.Body),
-			truncated:   response.Truncated,
-			contentType: response.ContentType,
-			remoteAddr:  response.RemoteAddr,
-			elapsedMs:   int32(response.ElapsedMs),
-		}, nil
+		return getURLResultFromGRPC(response), nil
 	})
 }
 
@@ -414,6 +531,17 @@ type Rule struct {
 	Payload string
 	Action  string
 	IsDNS   bool
+	// SPEC 167 — position of the rule in route.rules (IsDNS false) or dns.rules
+	// (IsDNS true) of the running config, and its matches since the core started.
+	// Zero counts are listed too: they are how the app finds rules that never fire.
+	// The last entry of each list is its final: Type "final", Index = number of
+	// rules, Payload = the final outbound or DNS server.
+	Index      int32
+	MatchCount int64
+	// SPEC 167 — bytes of the connections the rule chose the route for, closed and
+	// open: Upload from the client, Download to it. Zero for DNS entries.
+	Upload   int64
+	Download int64
 }
 
 // RuleIterator binds the rule snapshot for gomobile (no slice support across the bridge).
@@ -425,10 +553,17 @@ type RuleIterator interface {
 // PoolSlot is the libbox view of one round_robin rotation-pool slot (SPEC 019 v2). Slot is
 // the fixed slot index; Tag is the node currently in it; Delay is its last test result in
 // ms (0 = dead/not-measured — a live node is clamped to >= 1 server-side).
+// Quarantined, Connections and ConfirmedFailures are the self-heal state of the node
+// (SPEC 138): taken out of rotation until the next scheduled run, manual run or network
+// change; the slot counters since the node took the slot (both halved at 256
+// connections). All zero outside round_robin and from a core without them.
 type PoolSlot struct {
-	Slot  int32
-	Tag   string
-	Delay int32
+	Slot              int32
+	Tag               string
+	Delay             int32
+	Quarantined       bool
+	Connections       int32
+	ConfirmedFailures int32
 }
 
 // PoolSlotIterator binds the pool snapshot for gomobile.
@@ -437,25 +572,61 @@ type PoolSlotIterator interface {
 	HasNext() bool
 }
 
+// PoolState is the libbox view of a round_robin pool with the group-wide self-heal
+// state (SPEC 138). ShiftedKeys: keys moved off their own slot; MarkedKeys: keys marked as
+// an address problem; Frozen: the self-heal does nothing for now, FrozenSeconds is what is
+// left of it (0 while it lasts only for the full run after a network change).
+type PoolState struct {
+	ShiftedKeys   int32
+	MarkedKeys    int32
+	Frozen        bool
+	FrozenSeconds int32
+	slots         []*PoolSlot
+}
+
+// Slots returns the slot snapshot in slot order.
+func (s *PoolState) Slots() PoolSlotIterator {
+	return newIterator(s.slots)
+}
+
 // GetPool returns the current round_robin rotation pool of a urltest group (SPEC 019 v2).
 // A non-round_robin group (selector/least_test) or unknown tag yields an empty iterator —
 // "no pool", not an error. Lets the UI show which N nodes are actually in rotation, with
 // their delays, instead of the full 1000-node config list.
 func (c *CommandClient) GetPool(groupTag string) (PoolSlotIterator, error) {
-	return callWithResult(c, func(ctx context.Context, client daemon.StartedServiceClient) (PoolSlotIterator, error) {
+	state, err := c.GetPoolState(groupTag)
+	if err != nil {
+		return nil, err
+	}
+	return state.Slots(), nil
+}
+
+// GetPoolState is GetPool with the group-wide self-heal state (SPEC 138), from the same
+// GetPool call. A non-round_robin group or unknown tag yields no slots and zero state.
+func (c *CommandClient) GetPoolState(groupTag string) (*PoolState, error) {
+	return callWithResult(c, func(ctx context.Context, client daemon.StartedServiceClient) (*PoolState, error) {
 		list, err := client.GetPool(ctx, &daemon.GetPoolRequest{GroupTag: groupTag})
 		if err != nil {
 			return nil, E.Cause(err, "get pool")
 		}
-		slots := make([]*PoolSlot, 0, len(list.Slots))
+		state := &PoolState{
+			ShiftedKeys:   int32(list.ShiftedKeys),
+			MarkedKeys:    int32(list.MarkedKeys),
+			Frozen:        list.Frozen,
+			FrozenSeconds: int32(list.FrozenSeconds),
+			slots:         make([]*PoolSlot, 0, len(list.Slots)),
+		}
 		for _, slot := range list.Slots {
-			slots = append(slots, &PoolSlot{
-				Slot:  int32(slot.Slot),
-				Tag:   slot.Tag,
-				Delay: int32(slot.Delay),
+			state.slots = append(state.slots, &PoolSlot{
+				Slot:              int32(slot.Slot),
+				Tag:               slot.Tag,
+				Delay:             int32(slot.Delay),
+				Quarantined:       slot.Quarantined,
+				Connections:       int32(slot.Connections),
+				ConfirmedFailures: int32(slot.ConfirmedFailures),
 			})
 		}
-		return newIterator(slots), nil
+		return state, nil
 	})
 }
 
